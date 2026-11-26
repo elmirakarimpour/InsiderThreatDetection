@@ -1,0 +1,35 @@
+project:
+  name: insider-threat-detection
+  random_seed: 42
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  timestamp_column: date
+  user_id_column: user
+  label_column: label
+  sequence_length: 7
+
+split:
+  train_ratio: 0.60
+  validation_ratio: 0.20
+  test_ratio: 0.20
+  strategy: chronological
+
+model:
+  architecture: bilstm_autoencoder
+  hidden_size: 64
+  latent_size: 32
+  num_layers: 1
+  dropout: 0.0
+
+training:
+  epochs: 30
+  batch_size: 128
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  device: auto
+
+evaluation:
+  threshold_method: validation_quantile
+  validation_quantile: 0.95

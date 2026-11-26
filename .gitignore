@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+
+# Local data and generated artefacts
+data/raw/*
+data/interim/*
+data/processed/*
+data/external/*
+!data/raw/.gitkeep
+!data/interim/.gitkeep
+!data/processed/.gitkeep
+!data/external/.gitkeep
+artifacts/
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.parquet
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Packaging metadata
+*.egg-info/
