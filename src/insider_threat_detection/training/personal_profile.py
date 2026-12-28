@@ -1,19 +1,3 @@
-"""Build label-free personal behavioral profiles from the Train split.
-
-Run from the project root:
-    python -m insider_threat_detection.training.personal_profile --overwrite
-
-For every user-feature pair, this module stores two complementary views:
-1. Statistics over all calendar days in the user's Train history. These retain
-   how often the feature is absent across the full observed calendar.
-2. Statistics conditional on days with observed activity. These describe the
-   feature distribution when the user was active, without mixing inactive-day
-   zeros into the active-behavior distribution.
-
-Only the Train panel and the preprocessing feature manifest are loaded.
-Validation, Test, and incident labels are never accessed.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -25,316 +9,3434 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+try:
+    from ..data.feature_engineering import (
+        UNDEFINED_RATIO_DEFINITIONS,
+        apply_undefined_ratio_sentinels,
+    )
+except ImportError:
+    UNDEFINED_RATIO_DEFINITIONS = {}
+    apply_undefined_ratio_sentinels = None
+
 
 LOGGER = logging.getLogger("personal_profile")
 
-TRAIN_PANEL_PATH = Path("data/interim/cert_r52_train_panel.csv.gz")
-PREPROCESSING_REPORT_PATH = Path("data/interim/phase2_preprocessing_report.json")
-OUTPUT_DIR = Path("data/processed/personal_baseline")
-PROFILE_OUTPUT_PATH = OUTPUT_DIR / "train_user_feature_profiles.csv.gz"
-REPORT_OUTPUT_PATH = OUTPUT_DIR / "personal_profile_report.json"
 
-EXPECTED_MIN_DATE = pd.Timestamp("2010-01-02")
-EXPECTED_MAX_DATE = pd.Timestamp("2010-11-07")
-QUANTILES = (0.05, 0.25, 0.50, 0.75, 0.95)
-METADATA_COLUMNS = {"user_id", "date", "has_observed_events"}
+# ============================================================================
+# PROJECT PATHS
+# ============================================================================
+
+PREPROCESSING_REPORT = Path(
+    "data/interim/phase2_preprocessing_report.json"
+)
+
+TRAIN_PANEL = Path(
+    "data/interim/cert_r52_train_panel.csv.gz"
+)
+
+VALIDATION_PANEL = Path(
+    "data/interim/cert_r52_validation_panel.csv.gz"
+)
+
+TEST_PANEL = Path(
+    "data/interim/cert_r52_test_panel.csv.gz"
+)
 
 
-def _load_feature_manifest(path: Path) -> list[str]:
-    """Load and validate the exact retained feature order."""
-    if not path.is_file():
-        raise FileNotFoundError(f"Preprocessing report not found: {path}")
+OUTPUT_DIR = Path(
+    "data/processed/personal_profile"
+)
 
-    with path.open("r", encoding="utf-8") as file:
-        report = json.load(file)
+PROFILE_PATH = (
+    OUTPUT_DIR / "train_user_feature_profiles.csv.gz"
+)
+
+VALIDATION_DAILY_PATH = (
+    OUTPUT_DIR / "validation_personal_daily_scores.csv.gz"
+)
+
+TEST_DAILY_PATH = (
+    OUTPUT_DIR / "test_personal_daily_scores.csv.gz"
+)
+
+VALIDATION_WINDOWS_PATH = (
+    OUTPUT_DIR / "validation_personal_windows.csv.gz"
+)
+
+TEST_WINDOWS_PATH = (
+    OUTPUT_DIR / "test_personal_windows.csv.gz"
+)
+
+REPORT_PATH = (
+    OUTPUT_DIR / "personal_profile_report.json"
+)
+
+
+# ============================================================================
+# CHRONOLOGICAL SPLIT
+# ============================================================================
+
+TRAIN_START = "2010-01-02"
+TRAIN_END = "2010-11-07"
+
+VALIDATION_START = "2010-11-08"
+VALIDATION_END = "2011-02-18"
+
+TEST_START = "2011-02-19"
+TEST_END = "2011-06-02"
+
+
+# ============================================================================
+# STATISTICAL CONFIGURATION
+# ============================================================================
+
+RATIO_SENTINEL = -1.0
+
+BETA_PRIOR_STRENGTH = 8.0
+JEFFREYS_ALPHA = 0.5
+
+MIN_PERSONAL_OCCURRENCE_DAYS = 5
+MIN_PERSONAL_MAGNITUDE_SAMPLES = 5
+MIN_POPULATION_MAGNITUDE_SAMPLES = 5
+
+# A discrete count change must not be divided by an arbitrarily tiny
+# transformed scale. Count magnitude uses its natural one-count step.
+MAGNITUDE_SCALE_FLOOR = 0.25
+MAGNITUDE_SCORE_CAP = 6.0
+MAGNITUDE_PRIOR_STRENGTH = 20.0
+
+OCCURRENCE_MIN_PROBABILITY = 0.01
+OCCURRENCE_MAX_PROBABILITY = 0.99
+OCCURRENCE_NLL_CAP = float(-np.log(OCCURRENCE_MIN_PROBABILITY))
+
+OCCURRENCE_WEIGHT = 0.45
+MAGNITUDE_WEIGHT = 0.55
+
+WINDOW_SIZE = 7
+WINDOW_MAX_WEIGHT = 0.50
+WINDOW_MEAN_WEIGHT = 0.50
+
+USER_CALIBRATION_PRIOR_STRENGTH = 30.0
+MIN_USER_CALIBRATION_WINDOWS = 10
+
+ALERT_QUANTILES = (
+    0.90,
+    0.95,
+    0.975,
+)
+
+
+FEATURE_GROUPS = (
+    "hourly_pattern",
+    "email",
+    "file",
+    "http",
+    "device",
+    "logon",
+    "general",
+)
+
+
+METADATA_COLUMNS = {
+    "user_id",
+    "date",
+    "has_observed_events",
+}
+
+
+# ============================================================================
+# FEATURE REGISTRIES
+# ============================================================================
+
+SOURCE_PARENT_FEATURES = {
+    "logon_event_count",
+    "device_event_count",
+    "file_event_count",
+    "http_request_count",
+    "email_event_count",
+}
+
+
+SOURCE_TEMPORAL_PARENTS = {
+    "logon_weekday_off_hours_count": "logon_event_count",
+    "device_weekday_off_hours_count": "device_event_count",
+    "file_weekday_off_hours_count": "file_event_count",
+    "http_weekday_off_hours_count": "http_request_count",
+    "email_weekday_off_hours_count": "email_event_count",
+
+    "logon_weekend_event_count": "logon_event_count",
+    "device_weekend_event_count": "device_event_count",
+    "file_weekend_event_count": "file_event_count",
+    "http_weekend_event_count": "http_request_count",
+    "email_weekend_event_count": "email_event_count",
+}
+
+
+OCCURRENCE_REFERENCE_REGISTRY = {
+    "weekday_event_count": "weekday",
+    "weekend_event_count": "weekend",
+    "saturday_event_count": "saturday",
+    "sunday_event_count": "sunday",
+
+    "weekday_off_hours_event_count": "weekday",
+    "weekday_before_work_hours_event_count": "weekday",
+    "weekday_after_work_hours_event_count": "weekday",
+    "weekday_work_hours_event_count": "weekday",
+
+    **{
+        name: "weekday"
+        for name in SOURCE_TEMPORAL_PARENTS
+        if name.endswith("_weekday_off_hours_count")
+    },
+
+    **{
+        name: "weekend"
+        for name in SOURCE_TEMPORAL_PARENTS
+        if name.endswith("_weekend_event_count")
+    },
+}
+
+
+SIGNED_FEATURES = {
+    "logon_logoff_difference",
+    "device_connect_disconnect_difference",
+}
+
+
+CALENDAR_CONTEXT_FEATURES = {
+    "day_of_week",
+    "is_weekend",
+    "day_of_week_sin",
+    "day_of_week_cos",
+    "dayofweek_sin",
+    "dayofweek_cos",
+}
+
+
+# ============================================================================
+# FEATURE TYPE DETECTION
+# ============================================================================
+
+def is_ratio_feature(feature: str) -> bool:
+    name = feature.strip().lower()
+
+    return (
+        "ratio" in name
+        or name.endswith("_share")
+    )
+
+
+def is_calendar_feature(feature: str) -> bool:
+    name = feature.strip().lower()
+
+    return (
+        name in CALENDAR_CONTEXT_FEATURES
+        or name.startswith("calendar_")
+        or name in {
+            "week_sin",
+            "week_cos",
+            "weekday_sin",
+            "weekday_cos",
+        }
+    )
+
+
+def is_count_feature(feature: str) -> bool:
+    name = feature.strip().lower()
+
+    if is_ratio_feature(name):
+        return False
+
+    if is_calendar_feature(name):
+        return False
+
+    if name in SIGNED_FEATURES:
+        return False
+
+    if name in {
+        "first_event_hour",
+        "last_event_hour",
+    }:
+        return False
+
+    return (
+        name.endswith("_count")
+        or name in {
+            "total_event_count",
+            "unique_pc_count",
+            "active_hours_count",
+            "active_source_count",
+        }
+    )
+
+
+# ============================================================================
+# FEATURE GROUP ASSIGNMENT
+# ============================================================================
+
+def feature_group(feature: str) -> str:
+    """Assign features to their originating source before temporal type."""
+    name = feature.strip().lower()
+
+    # Source prefix has priority: e.g. device_weekend_event_count remains
+    # a Device feature, not a generic hourly-pattern feature.
+    source_prefixes = (
+        ("email_", "email"),
+        ("file_", "file"),
+        ("http_", "http"),
+        ("device_", "device"),
+        ("logon_", "logon"),
+    )
+    for prefix, group in source_prefixes:
+        if name.startswith(prefix):
+            return group
+
+    if name in {
+        "emails_with_attachments_count",
+        "total_attachment_count",
+        "unique_email_recipient_count",
+        "bcc_email_count",
+        "multi_recipient_email_count",
+        "unique_external_recipient_count",
+    }:
+        return "email"
+
+    if name in {
+        "unique_file_count",
+        "unique_file_extension_count",
+        "document_file_count",
+        "pdf_file_count",
+        "image_file_count",
+        "text_file_count",
+        "archive_file_count",
+        "executable_file_count",
+    }:
+        return "file"
+
+    if name in {"unique_host_count", "unique_url_count"}:
+        return "http"
+
+    temporal_tokens = (
+        "weekday_",
+        "weekend_",
+        "saturday_",
+        "sunday_",
+        "off_hours",
+        "before_work",
+        "after_work",
+        "work_hours",
+        "first_event_hour",
+        "last_event_hour",
+        "active_hours",
+    )
+    if name.startswith("hour_") or any(token in name for token in temporal_tokens):
+        return "hourly_pattern"
+
+    if name in {"logon_count", "logoff_count", "logon_logoff_difference"}:
+        return "logon"
+
+    return "general"
+
+
+def feature_family(feature: str) -> str:
+    """Collapse highly correlated features into a shared evidence family."""
+    name = feature.strip().lower()
+    group = feature_group(feature)
+
+    if name.startswith("hour_"):
+        return f"{group}:hour_histogram"
+    if name in SOURCE_PARENT_FEATURES:
+        return f"{group}:source_activity"
+    if name in SOURCE_TEMPORAL_PARENTS:
+        return f"{group}:source_temporal"
+
+    parent = feature_parent_source(feature)
+    if parent:
+        return f"{group}:parent:{parent}"
+
+    if is_ratio_feature(feature):
+        return f"{group}:ratios"
+
+    if any(token in name for token in ("size", "bytes", "attachment", "volume")):
+        return f"{group}:volume_size"
+
+    if any(token in name for token in ("unique", "diversity", "distinct")):
+        return f"{group}:diversity"
+
+    # Remove the source prefix and generic measurement suffixes. This keeps
+    # related count/share variants together without merging unrelated sources.
+    stem = name
+    for prefix in ("email_", "file_", "http_", "device_", "logon_"):
+        if stem.startswith(prefix):
+            stem = stem[len(prefix):]
+            break
+    for suffix in ("_event_count", "_request_count", "_count", "_ratio", "_share"):
+        if stem.endswith(suffix):
+            stem = stem[:-len(suffix)]
+            break
+    stem = stem.strip("_") or "miscellaneous"
+    return f"{group}:{stem}"
+
+
+# ============================================================================
+# PARENT FEATURE REGISTRY
+# ============================================================================
+
+def feature_parent_source(feature: str) -> str | None:
+
+    name = feature.strip().lower()
+
+    exact_parents = {
+
+        "weekday_off_hours_event_ratio":
+            "weekday_event_count",
+
+        "weekday_before_work_hours_ratio":
+            "weekday_event_count",
+
+        "weekday_after_work_hours_ratio":
+            "weekday_event_count",
+
+        "weekend_event_ratio":
+            "total_event_count",
+
+        "file_write_to_open_ratio":
+            "file_open_count",
+
+        "file_removable_activity_ratio":
+            "file_event_count",
+
+        "email_send_receive_ratio":
+            "email_receive_count",
+
+        "email_attachment_ratio":
+            "email_event_count",
+
+        "http_unique_host_ratio":
+            "http_request_count",
+
+        "http_top_host_share":
+            "unique_host_count",
+
+        "email_sent_attachment_count":
+            "email_send_count",
+
+        "email_received_attachment_count":
+            "email_receive_count",
+
+        "file_open_from_local_count":
+            "file_open_count",
+
+        "file_open_from_removable_count":
+            "file_open_count",
+
+        "file_write_to_removable_count":
+            "file_write_count",
+
+        "device_file_tree_nonempty_count":
+            "device_event_count",
+
+        "device_unique_drive_count":
+            "device_file_tree_nonempty_count",
+
+        "http_host_entropy":
+            "unique_host_count",
+
+        "logon_count":
+            "logon_event_count",
+
+        "logoff_count":
+            "logon_event_count",
+
+        "logon_logoff_difference":
+            "logon_event_count",
+
+        "device_connect_disconnect_difference":
+            "device_event_count",
+
+        "unique_host_count":
+            "http_request_count",
+
+        "unique_url_count":
+            "http_request_count",
+
+        "unique_file_count":
+            "file_event_count",
+
+        "unique_file_extension_count":
+            "file_event_count",
+
+        "document_file_count":
+            "file_event_count",
+
+        "pdf_file_count":
+            "file_event_count",
+
+        "image_file_count":
+            "file_event_count",
+
+        "text_file_count":
+            "file_event_count",
+
+        "archive_file_count":
+            "file_event_count",
+
+        "executable_file_count":
+            "file_event_count",
+
+        "unique_email_recipient_count":
+            "email_event_count",
+
+        "emails_with_attachments_count":
+            "email_event_count",
+
+        "total_attachment_count":
+            "email_event_count",
+
+        "bcc_email_count":
+            "email_event_count",
+
+        "multi_recipient_email_count":
+            "email_event_count",
+
+        "unique_external_recipient_count":
+            "email_event_count",
+    }
+
+    if name in exact_parents:
+        return exact_parents[name]
+
+    global_features = {
+        "total_event_count",
+        "active_hours_count",
+        "unique_pc_count",
+        "active_source_count",
+        "active_hour_ratio",
+
+        "weekday_event_count",
+        "weekday_off_hours_event_count",
+        "weekday_before_work_hours_event_count",
+        "weekday_after_work_hours_event_count",
+        "weekday_work_hours_event_count",
+
+        "weekend_event_count",
+        "saturday_event_count",
+        "sunday_event_count",
+
+        "first_event_hour",
+        "last_event_hour",
+
+        "day_of_week",
+        "day_of_week_sin",
+        "day_of_week_cos",
+        "is_weekend",
+    }
+
+    if name in global_features:
+        return None
+
+    if name.startswith("device_file_tree_"):
+        return "device_file_tree_nonempty_count"
+
+    if name.startswith("email_sent_size_"):
+        return "email_send_count"
+
+    if name.startswith("email_received_size_"):
+        return "email_receive_count"
+
+    if name.startswith("email_"):
+        return "email_event_count"
+
+    if name.startswith("device_"):
+        return "device_event_count"
+
+    if name.startswith("file_"):
+        return "file_event_count"
+
+    if name.startswith("http_"):
+        return "http_request_count"
+
+    if name.startswith("logon_"):
+        return "logon_event_count"
+
+    return None
+
+
+# ============================================================================
+# CALENDAR CONTEXT
+# ============================================================================
+
+def feature_stratum_mask(
+    dates: pd.Series,
+    feature: str,
+) -> np.ndarray:
+
+    day = pd.to_datetime(dates).dt.dayofweek.to_numpy()
+
+    stratum = OCCURRENCE_REFERENCE_REGISTRY.get(feature)
+
+    if stratum is None:
+        return np.ones(len(day), dtype=bool)
+
+    if stratum == "weekday":
+        return day < 5
+
+    if stratum == "weekend":
+        return day >= 5
+
+    if stratum == "saturday":
+        return day == 5
+
+    if stratum == "sunday":
+        return day == 6
+
+    raise ValueError(
+        f"Unsupported calendar stratum: {stratum}"
+    )
+
+
+# ============================================================================
+# FEATURE APPLICABILITY
+# ============================================================================
+
+def feature_applicability_masks(
+    panel: pd.DataFrame,
+    feature: str,
+    values: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+
+    """
+    Return occurrence and magnitude applicability masks.
+
+    Count features:
+        Occurrence:
+            Observed active user-days only, including genuine source-zero days.
+            Train fitting and Validation/Test scoring use this same domain.
+
+        Magnitude:
+            Positive eligible active-day values only.
+
+    Child count features:
+        Parent source must be active.
+
+    Source-temporal counts:
+        Measured per eligible active user-day and grouped by source.
+
+    Continuous/event-time features:
+        Evaluated only on observed days.
+
+    Ratios:
+        Require a valid positive denominator.
+    """
+
+    row_count = len(panel)
+
+    if values is None:
+
+        values = panel[feature].to_numpy(
+            dtype=np.float64,
+            copy=False,
+        )
+
+    else:
+
+        values = np.asarray(
+            values,
+            dtype=np.float64,
+        )
+
+    if values.shape != (row_count,):
+        raise ValueError(
+            f"Invalid values shape for {feature}."
+        )
+
+    if is_calendar_feature(feature):
+        return (
+            np.zeros(row_count, dtype=bool),
+            np.zeros(row_count, dtype=bool),
+        )
+
+    finite = np.isfinite(values)
+
+    context = feature_stratum_mask(
+        panel["date"],
+        feature,
+    )
+
+    # --------------------------------------------------------
+    # RATIO FEATURES
+    # --------------------------------------------------------
+
+    if is_ratio_feature(feature):
+
+        parent = feature_parent_source(feature)
+
+        if parent and parent in panel.columns:
+
+            denominator = pd.to_numeric(
+                panel[parent],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+
+            denominator_valid = denominator > 0
+
+        else:
+
+            denominator_valid = (
+                panel["has_observed_events"]
+                .to_numpy(dtype=bool)
+            )
+
+        magnitude = (
+            context
+            & finite
+            & (values != RATIO_SENTINEL)
+            & denominator_valid
+        )
+
+        return (
+            np.zeros(row_count, dtype=bool),
+            magnitude,
+        )
+
+    # --------------------------------------------------------
+    # COUNT FEATURES
+    # --------------------------------------------------------
+
+    if is_count_feature(feature):
+
+        parent = feature_parent_source(feature)
+
+        is_source_temporal = (
+            feature in SOURCE_TEMPORAL_PARENTS
+        )
+
+        # Source-temporal counts represent activity frequency
+        # per eligible calendar day.
+        #
+        # Other child counts are conditional on parent activity.
+
+        if (
+            parent is not None
+            and parent != feature
+            and parent in panel.columns
+            and not is_source_temporal
+            and feature not in OCCURRENCE_REFERENCE_REGISTRY
+        ):
+
+            parent_active = pd.to_numeric(
+                panel[parent],
+                errors="coerce",
+            ).to_numpy(dtype=float) > 0
+
+            context = context & parent_active
+
+        # Train and scoring use the same domain: active user-days only.
+        # Days with no telemetry anywhere are not interpreted as observed
+        # zeros for each source; they are not scored by this pipeline either.
+        observed = panel["has_observed_events"].to_numpy(dtype=bool)
+        occurrence = context & finite & observed
+
+        magnitude = (
+            context
+            & finite
+            & observed
+            & (values > 0)
+        )
+
+        return occurrence, magnitude
+
+    # --------------------------------------------------------
+    # CONTINUOUS AND EVENT-TIME FEATURES
+    # --------------------------------------------------------
+
+    observed = (
+        panel["has_observed_events"]
+        .to_numpy(dtype=bool)
+    )
+
+    parent = feature_parent_source(feature)
+
+    if (
+        parent
+        and parent != feature
+        and parent in panel.columns
+    ):
+
+        parent_active = pd.to_numeric(
+            panel[parent],
+            errors="coerce",
+        ).to_numpy(dtype=float) > 0
+
+        magnitude = (
+            context
+            & observed
+            & parent_active
+            & finite
+        )
+
+    else:
+
+        magnitude = (
+            context
+            & observed
+            & finite
+        )
+
+    return (
+        np.zeros(row_count, dtype=bool),
+        magnitude,
+    )
+
+
+# ============================================================================
+# INPUT VALIDATION
+# ============================================================================
+
+def configure_logging() -> None:
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+    )
+
+
+def parse_boolean(series: pd.Series) -> pd.Series:
+
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype(bool)
+
+    if pd.api.types.is_numeric_dtype(series):
+
+        if not series.isin([0, 1]).all():
+            raise ValueError(
+                "Invalid has_observed_events values."
+            )
+
+        return series.astype(bool)
+
+    mapped = (
+        series.astype("string")
+        .str.strip()
+        .str.lower()
+        .map({
+            "true": True,
+            "false": False,
+            "1": True,
+            "0": False,
+        })
+    )
+
+    if mapped.isna().any():
+        raise ValueError(
+            "Invalid has_observed_events values."
+        )
+
+    return mapped.astype(bool)
+
+
+def load_feature_manifest() -> list[str]:
+
+    if not PREPROCESSING_REPORT.is_file():
+        raise FileNotFoundError(PREPROCESSING_REPORT)
+
+    with PREPROCESSING_REPORT.open(
+        "r",
+        encoding="utf-8",
+    ) as stream:
+
+        report = json.load(stream)
 
     features = report.get("retained_features")
+
     if not isinstance(features, list) or not features:
-        raise ValueError("The preprocessing report has no retained_features list.")
-    if not all(isinstance(name, str) and name for name in features):
-        raise ValueError("retained_features contains an invalid feature name.")
+        raise ValueError(
+            "retained_features is missing or empty."
+        )
+
+    features = [str(x) for x in features]
+
     if len(features) != len(set(features)):
-        raise ValueError("retained_features contains duplicate feature names.")
+        raise ValueError(
+            "Duplicate feature names in retained_features."
+        )
+
     if METADATA_COLUMNS.intersection(features):
-        raise ValueError("Metadata columns must not be used as model features.")
+        raise ValueError(
+            "Metadata columns cannot be model features."
+        )
 
     return features
 
 
-def _load_train_panel(path: Path, features: list[str]) -> pd.DataFrame:
-    """Load and validate only the Train daily user panel."""
+def load_panel(
+    path: Path,
+    features: list[str],
+    expected_start: str,
+    expected_end: str,
+) -> pd.DataFrame:
+
     if not path.is_file():
         raise FileNotFoundError(
-            f"Train panel not found: {path}\n"
-            "Expected data/interim/cert_r52_train_panel.csv.gz."
+            f"Panel not found: {path}"
         )
 
-    required_columns = ["user_id", "date", "has_observed_events", *features]
-    panel = pd.read_csv(path, usecols=required_columns)
+    header = set(
+        pd.read_csv(
+            path,
+            compression="infer",
+            nrows=0,
+        ).columns
+    )
 
-    missing = set(required_columns).difference(panel.columns)
-    if missing:
-        raise ValueError(f"Train panel is missing columns: {sorted(missing)}")
-    if panel.empty:
-        raise ValueError("Train panel is empty.")
+    base_columns = {
+        "user_id",
+        "date",
+        "has_observed_events",
+    }
 
-    panel["user_id"] = panel["user_id"].astype("string").str.strip()
-    if panel["user_id"].isna().any() or panel["user_id"].eq("").any():
-        raise ValueError("Train panel contains missing or blank user IDs.")
+    missing_features = set(features) - header
 
-    panel["date"] = pd.to_datetime(panel["date"], errors="raise").dt.normalize()
-    observed = panel["has_observed_events"]
-    if not observed.isin([True, False, 0, 1]).all():
-        raise ValueError("has_observed_events must contain only boolean values.")
-    panel["has_observed_events"] = observed.astype(bool)
-
-    if panel.duplicated(["user_id", "date"]).any():
-        raise ValueError("Duplicate (user_id, date) rows found in Train panel.")
-
-    min_date = panel["date"].min()
-    max_date = panel["date"].max()
-    if min_date < EXPECTED_MIN_DATE or max_date > EXPECTED_MAX_DATE:
+    if missing_features:
         raise ValueError(
-            "Train panel contains dates outside the expected Train period: "
-            f"{min_date.date()} through {max_date.date()}."
+            f"Missing model features in {path}: "
+            f"{sorted(missing_features)}"
         )
 
-    for feature in features:
-        panel[feature] = pd.to_numeric(panel[feature], errors="raise")
-
-    values = panel[features].to_numpy(dtype=np.float64, copy=False)
-    if not np.isfinite(values).all():
-        raise ValueError("Train panel contains NaN or infinite feature values.")
-
-    # All source-derived event counts must be zero on explicitly inactive days.
-    # Calendar descriptors (e.g. is_weekend and day-of-week encodings) are
-    # intentionally not constrained by this check.
-    event_activity_columns = [
-        name
-        for name in features
-        if name.endswith("_count") or name in {
-            "total_event_count",
-            "active_hours_count",
-            "unique_pc_count",
-            "first_event_hour",
-            "last_event_hour",
-            "active_source_count",
-        }
-    ]
-    inactive = ~panel["has_observed_events"]
-    if event_activity_columns and inactive.any():
-        inactive_values = panel.loc[inactive, event_activity_columns].to_numpy(
-            dtype=np.float64,
-            copy=False,
+    support_columns = {
+        parent
+        for feature in features
+        for parent in (
+            feature_parent_source(feature),
         )
-        if np.any(inactive_values != 0):
-            raise ValueError(
-                "Found non-zero event-activity features on rows marked as inactive. "
-                "Inspect panel construction before fitting personal profiles."
-            )
+        if parent is not None and parent != feature
+    }
+
+    ratio_components = {
+        component
+        for feature in features
+        for component in UNDEFINED_RATIO_DEFINITIONS.get(
+            feature,
+            (),
+        )
+    }
+
+    support_columns.update(ratio_components)
+
+    missing_support = support_columns - header
+
+    if missing_support:
+        raise ValueError(
+            f"Missing feature support columns in {path}: "
+            f"{sorted(missing_support)}"
+        )
+
+    missing_base = base_columns - header
+
+    if missing_base:
+        raise ValueError(
+            f"Missing required columns in {path}: "
+            f"{sorted(missing_base)}"
+        )
+
+    usecols = sorted(
+        base_columns
+        | set(features)
+        | support_columns
+    )
+
+    LOGGER.info("Loading panel: %s", path)
+
+    panel = pd.read_csv(
+        path,
+        compression="infer",
+        usecols=usecols,
+    )
+
+    if panel.empty:
+        raise ValueError(
+            f"Panel is empty: {path}"
+        )
+
+    panel["user_id"] = (
+        panel["user_id"]
+        .astype("string")
+        .str.strip()
+    )
+
+    if (
+        panel["user_id"].isna().any()
+        or panel["user_id"].eq("").any()
+    ):
+        raise ValueError(
+            f"Blank user_id in {path}"
+        )
+
+    panel["date"] = pd.to_datetime(
+        panel["date"],
+        errors="raise",
+    ).dt.normalize()
+
+    panel["has_observed_events"] = parse_boolean(
+        panel["has_observed_events"]
+    )
+
+    if panel.duplicated(
+        ["user_id", "date"]
+    ).any():
+        raise ValueError(
+            f"Duplicate user-day rows in {path}"
+        )
+
+    actual_start = panel["date"].min()
+    actual_end = panel["date"].max()
+
+    if (
+        actual_start != pd.Timestamp(expected_start)
+        or actual_end != pd.Timestamp(expected_end)
+    ):
+        raise ValueError(
+            f"Unexpected date range in {path}: "
+            f"{actual_start} -> {actual_end}"
+        )
+
+    numeric_columns = sorted(
+        set(features) | support_columns
+    )
+
+    for column in numeric_columns:
+        panel[column] = pd.to_numeric(
+            panel[column],
+            errors="raise",
+        )
+
+    numeric = panel[
+        numeric_columns
+    ].to_numpy(dtype=float)
+
+    if not np.isfinite(numeric).all():
+        raise ValueError(
+            f"Non-finite feature/support values in {path}"
+        )
+
+    # Apply undefined-ratio sentinels in memory.
+    # No ratiofixed files are required or generated.
+
+    if apply_undefined_ratio_sentinels is not None:
+
+        panel = apply_undefined_ratio_sentinels(
+            panel
+        )
+
+    panel = (
+        panel.sort_values(
+            ["user_id", "date"],
+            kind="mergesort",
+        )
+        .reset_index(drop=True)
+    )
+
+    LOGGER.info(
+        "Loaded %s rows | %s users | %s features.",
+        f"{len(panel):,}",
+        f"{panel['user_id'].nunique():,}",
+        len(features),
+    )
 
     return panel
 
 
-def _profile_one_user(
-    user_id: str,
-    user_frame: pd.DataFrame,
-    features: list[str],
-) -> pd.DataFrame:
-    """Build all-calendar and active-day statistics for one user."""
-    all_values = user_frame[features].to_numpy(dtype=np.float64, copy=False)
-    active_frame = user_frame.loc[user_frame["has_observed_events"]]
-    active_values = active_frame[features].to_numpy(dtype=np.float64, copy=False)
+# ============================================================================
+# STATISTICAL HELPERS
+# ============================================================================
 
-    history_days = int(len(user_frame))
-    active_days = int(len(active_frame))
-    if history_days == 0 or active_days == 0:
-        raise ValueError(f"User {user_id} has no usable Train history.")
+def _quantile_summary(
+    values: np.ndarray,
+) -> dict[str, float]:
 
-    all_q = np.quantile(all_values, QUANTILES, axis=0)
-    active_q = np.quantile(active_values, QUANTILES, axis=0)
+    values = np.asarray(
+        values,
+        dtype=float,
+    )
 
-    return pd.DataFrame(
-        {
-            "user_id": user_id,
-            "feature": features,
-            "history_days": history_days,
-            "active_days": active_days,
-            "inactive_days": history_days - active_days,
-            "active_day_rate": active_days / history_days,
-            "all_q05": all_q[0],
-            "all_q25": all_q[1],
-            "all_median": all_q[2],
-            "all_q75": all_q[3],
-            "all_q95": all_q[4],
-            "all_zero_rate": np.mean(all_values == 0, axis=0),
-            "all_nonzero_rate": np.mean(all_values != 0, axis=0),
-            "active_q05": active_q[0],
-            "active_q25": active_q[1],
-            "active_median": active_q[2],
-            "active_q75": active_q[3],
-            "active_q95": active_q[4],
-            "active_zero_rate": np.mean(active_values == 0, axis=0),
-            "active_nonzero_rate": np.mean(active_values != 0, axis=0),
+    values = values[np.isfinite(values)]
+
+    if values.size == 0:
+
+        return {
+            "q05": np.nan,
+            "q25": np.nan,
+            "median": np.nan,
+            "q75": np.nan,
+            "q95": np.nan,
         }
+
+    quantiles = np.quantile(
+        values,
+        [0.05, 0.25, 0.50, 0.75, 0.95],
+    )
+
+    return dict(
+        zip(
+            ("q05", "q25", "median", "q75", "q95"),
+            map(float, quantiles),
+        )
     )
 
 
-def _build_profiles(panel: pd.DataFrame, features: list[str]) -> pd.DataFrame:
-    """Compute user-feature profiles using Train rows only."""
-    records: list[pd.DataFrame] = []
-    grouped = panel.groupby("user_id", sort=True, observed=True)
-    total_users = int(panel["user_id"].nunique())
+def _group_occurrence_statistics(
+    user_ids: np.ndarray,
+    values: np.ndarray,
+    mask: np.ndarray,
+) -> pd.DataFrame:
 
-    for user_number, (user_id, user_frame) in enumerate(grouped, start=1):
-        records.append(_profile_one_user(user_id, user_frame, features))
+    selected = mask & np.isfinite(values)
 
-        if user_number % 250 == 0 or user_number == total_users:
-            LOGGER.info("Processed user profiles: %d/%d", user_number, total_users)
+    if not selected.any():
 
-    profiles = pd.concat(records, ignore_index=True)
-    expected_rows = total_users * len(features)
+        return pd.DataFrame(
+            columns=[
+                "user_id",
+                "occurrence_days",
+                "occurrence_events",
+                "occurrence_rate",
+            ]
+        )
+
+    work = pd.DataFrame({
+        "user_id": user_ids[selected],
+        "value": values[selected],
+    })
+
+    grouped = work.groupby(
+        "user_id",
+        sort=False,
+        observed=True,
+    )["value"]
+
+    result = grouped.agg(
+        occurrence_days="count",
+        occurrence_events=lambda x: int(
+            (x > 0).sum()
+        ),
+    ).reset_index()
+
+    result["occurrence_rate"] = (
+        result["occurrence_events"]
+        / result["occurrence_days"]
+    )
+
+    return result
+
+
+def _group_magnitude_statistics(
+    user_ids: np.ndarray,
+    values: np.ndarray,
+    mask: np.ndarray,
+) -> pd.DataFrame:
+
+    selected = mask & np.isfinite(values)
+
+    if not selected.any():
+
+        return pd.DataFrame(
+            columns=[
+                "user_id",
+                "magnitude_days",
+                "q05",
+                "q25",
+                "median",
+                "q75",
+                "q95",
+            ]
+        )
+
+    work = pd.DataFrame({
+        "user_id": user_ids[selected],
+        "value": values[selected],
+    })
+
+    grouped = work.groupby(
+        "user_id",
+        sort=False,
+        observed=True,
+    )["value"]
+
+    counts = (
+        grouped.size()
+        .rename("magnitude_days")
+        .reset_index()
+    )
+
+    quantiles = (
+        grouped
+        .quantile([
+            0.05,
+            0.25,
+            0.50,
+            0.75,
+            0.95,
+        ])
+        .unstack()
+    )
+
+    quantiles.columns = [
+        "q05",
+        "q25",
+        "median",
+        "q75",
+        "q95",
+    ]
+
+    return counts.merge(
+        quantiles.reset_index(),
+        on="user_id",
+        how="left",
+        validate="one_to_one",
+    )
+
+
+def _population_statistics(
+    values: np.ndarray,
+    occurrence_mask: np.ndarray,
+    magnitude_mask: np.ndarray,
+) -> dict[str, Any]:
+
+    occurrence_values = values[
+        occurrence_mask & np.isfinite(values)
+    ]
+
+    magnitude_values = values[
+        magnitude_mask & np.isfinite(values)
+    ]
+
+    occurrence_days = int(
+        occurrence_values.size
+    )
+
+    occurrence_events = int(
+        np.count_nonzero(occurrence_values > 0)
+    )
+
+    # Jeffreys smoothing is permitted only when actual
+    # eligible observations exist.
+
+    if occurrence_days > 0:
+
+        occurrence_rate = (
+            occurrence_events + JEFFREYS_ALPHA
+        ) / (
+            occurrence_days + 2.0 * JEFFREYS_ALPHA
+        )
+
+    else:
+
+        occurrence_rate = np.nan
+
+    result = {
+        "population_occurrence_days": occurrence_days,
+        "population_occurrence_events": occurrence_events,
+        "population_occurrence_rate": (
+            float(occurrence_rate)
+            if np.isfinite(occurrence_rate)
+            else np.nan
+        ),
+        "population_magnitude_days": int(
+            magnitude_values.size
+        ),
+    }
+
+    result.update({
+        f"population_{key}": value
+        for key, value in _quantile_summary(
+            magnitude_values
+        ).items()
+    })
+
+    return result
+
+
+# ============================================================================
+# PERSONAL PROFILE CONSTRUCTION
+# ============================================================================
+
+def build_personal_profiles(
+    train: pd.DataFrame,
+    features: list[str],
+) -> pd.DataFrame:
+
+    """
+    Build user-specific behavioral profiles using Train only.
+
+    No fabricated occurrence probability is emitted when neither
+    eligible personal observations nor eligible population observations
+    exist.
+    """
+
+    LOGGER.info(
+        "Building personal profiles from Train only."
+    )
+
+    user_ids = (
+        train["user_id"]
+        .astype(str)
+        .to_numpy(dtype=object)
+    )
+
+    users = np.sort(
+        pd.unique(user_ids)
+    )
+
+    profile_frames = []
+
+    for feature_number, feature in enumerate(
+        features,
+        start=1,
+    ):
+
+        values = train[feature].to_numpy(
+            dtype=float,
+            copy=False,
+        )
+
+        occurrence_mask, magnitude_mask = (
+            feature_applicability_masks(
+                train,
+                feature,
+                values,
+            )
+        )
+
+        valid = np.isfinite(values)
+
+        if is_ratio_feature(feature):
+            valid &= values != RATIO_SENTINEL
+
+        occurrence_mask &= valid
+        magnitude_mask &= valid
+
+        occurrence_stats = (
+            _group_occurrence_statistics(
+                user_ids,
+                values,
+                occurrence_mask,
+            )
+        )
+
+        magnitude_stats = (
+            _group_magnitude_statistics(
+                user_ids,
+                values,
+                magnitude_mask,
+            )
+        )
+
+        population = _population_statistics(
+            values,
+            occurrence_mask,
+            magnitude_mask,
+        )
+
+        frame = pd.DataFrame({
+            "user_id": users,
+        })
+
+        frame = frame.merge(
+            occurrence_stats,
+            on="user_id",
+            how="left",
+            validate="one_to_one",
+        )
+
+        frame = frame.merge(
+            magnitude_stats,
+            on="user_id",
+            how="left",
+            validate="one_to_one",
+        )
+
+        for column in (
+            "occurrence_days",
+            "occurrence_events",
+            "magnitude_days",
+        ):
+
+            frame[column] = (
+                pd.to_numeric(
+                    frame[column],
+                    errors="coerce",
+                )
+                .fillna(0)
+                .astype(np.int32)
+            )
+
+        frame = frame.rename(
+            columns={
+                "occurrence_days": "personal_occurrence_days",
+                "occurrence_events": "personal_occurrence_events",
+                "occurrence_rate": "personal_occurrence_rate",
+                "magnitude_days": "personal_magnitude_days",
+                "q05": "personal_q05",
+                "q25": "personal_q25",
+                "median": "personal_median",
+                "q75": "personal_q75",
+                "q95": "personal_q95",
+            }
+        )
+
+        frame["feature"] = feature
+
+        frame["feature_group"] = feature_group(
+            feature
+        )
+
+        frame["feature_kind"] = (
+            "count"
+            if is_count_feature(feature)
+            else (
+                "ratio"
+                if is_ratio_feature(feature)
+                else "continuous"
+            )
+        )
+
+        frame["calendar_context"] = (
+            OCCURRENCE_REFERENCE_REGISTRY.get(
+                feature,
+                "all_days",
+            )
+        )
+
+        for key, value in population.items():
+            frame[key] = value
+
+        personal_occurrence_days = (
+            frame["personal_occurrence_days"]
+            .to_numpy(dtype=float)
+        )
+
+        personal_occurrence_events = (
+            frame["personal_occurrence_events"]
+            .to_numpy(dtype=float)
+        )
+
+        personal_magnitude_days = (
+            frame["personal_magnitude_days"]
+            .to_numpy(dtype=float)
+        )
+
+        population_occurrence_days = int(
+            population["population_occurrence_days"]
+        )
+
+        population_magnitude_days = int(
+            population["population_magnitude_days"]
+        )
+
+        is_count = is_count_feature(feature)
+
+        # ----------------------------------------------------
+        # OCCURRENCE MODEL
+        # ----------------------------------------------------
+
+        if is_count:
+
+            population_rate = population[
+                "population_occurrence_rate"
+            ]
+
+            probability = np.full(
+                len(frame),
+                np.nan,
+                dtype=float,
+            )
+
+            occurrence_source = np.full(
+                len(frame),
+                "unavailable",
+                dtype=object,
+            )
+
+            population_supported = (
+                population_occurrence_days > 0
+                and np.isfinite(population_rate)
+            )
+
+            personal_supported = (
+                personal_occurrence_days > 0
+            )
+
+            if population_supported:
+
+                # A long series of zeros is not positive personal evidence.
+                # In particular, it must not create a near-zero probability
+                # for a user's first Device/Email/File/HTTP/Logon event.
+                has_personal_positive_history = (
+                    personal_occurrence_events > 0
+                )
+
+                probability[:] = float(population_rate)
+                occurrence_source[:] = "population_fallback"
+
+                # Shrink only users with at least one positive Train event.
+                shrunk_probability = (
+                    personal_occurrence_events
+                    + BETA_PRIOR_STRENGTH * population_rate
+                ) / (
+                    personal_occurrence_days
+                    + BETA_PRIOR_STRENGTH
+                )
+
+                probability[has_personal_positive_history] = (
+                    shrunk_probability[has_personal_positive_history]
+                )
+
+                enough_personal = (
+                    personal_occurrence_days >= MIN_PERSONAL_OCCURRENCE_DAYS
+                ) & has_personal_positive_history
+
+                occurrence_source[has_personal_positive_history] = np.where(
+                    enough_personal[has_personal_positive_history],
+                    "personal_shrunk",
+                    "hybrid",
+                )
+
+                probability = np.clip(
+                    probability,
+                    OCCURRENCE_MIN_PROBABILITY,
+                    OCCURRENCE_MAX_PROBABILITY,
+                )
+
+            else:
+
+                # No valid population reference.
+                # Use personal evidence only if it exists.
+
+                probability[personal_supported] = (
+                    personal_occurrence_events[personal_supported]
+                    + JEFFREYS_ALPHA
+                ) / (
+                    personal_occurrence_days[personal_supported]
+                    + 2.0 * JEFFREYS_ALPHA
+                )
+
+                occurrence_source[personal_supported] = (
+                    "personal_beta"
+                )
+
+            frame[
+                "effective_occurrence_probability"
+            ] = probability
+
+            frame["occurrence_source"] = (
+                occurrence_source
+            )
+
+        else:
+
+            frame[
+                "effective_occurrence_probability"
+            ] = np.nan
+
+            frame["occurrence_source"] = (
+                "not_applicable"
+            )
+
+        # ----------------------------------------------------
+        # MAGNITUDE MODEL
+        # ----------------------------------------------------
+
+        personal_magnitude_supported = personal_magnitude_days > 0
+        population_magnitude_supported = population_magnitude_days > 0
+
+        # Continuous shrinkage: small personal samples remain informative,
+        # but are pulled toward the Train population distribution.
+        personal_weight = (
+            personal_magnitude_days
+            / (personal_magnitude_days + MAGNITUDE_PRIOR_STRENGTH)
+        )
+        personal_weight = np.clip(personal_weight, 0.0, 1.0)
+
+        frame["magnitude_source"] = np.select(
+            [
+                personal_magnitude_supported & population_magnitude_supported,
+                personal_magnitude_supported,
+                population_magnitude_supported,
+            ],
+            [
+                "personal_shrunk",
+                "personal",
+                "population_fallback",
+            ],
+            default="unavailable",
+        )
+
+        for quantile in ("q05", "q25", "median", "q75", "q95"):
+            personal_values = pd.to_numeric(
+                frame[f"personal_{quantile}"],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+
+            population_value = float(
+                population[f"population_{quantile}"]
+            )
+
+            effective_values = np.full(len(frame), np.nan, dtype=float)
+            personal_valid = (
+                personal_magnitude_supported
+                & np.isfinite(personal_values)
+            )
+
+            if np.isfinite(population_value):
+                effective_values[:] = population_value
+                effective_values[personal_valid] = (
+                    personal_weight[personal_valid] * personal_values[personal_valid]
+                    + (1.0 - personal_weight[personal_valid]) * population_value
+                )
+            else:
+                effective_values[personal_valid] = personal_values[personal_valid]
+
+            frame[f"effective_{quantile}"] = effective_values
+
+        use_personal_magnitude = personal_magnitude_supported
+        use_population_magnitude = (
+            ~personal_magnitude_supported
+            & bool(population_magnitude_supported)
+        )
+
+        # ----------------------------------------------------
+        # PROFILE SOURCE
+        # ----------------------------------------------------
+
+        if is_count:
+
+            personal_occurrence = np.isin(
+                occurrence_source,
+                [
+                    "personal_shrunk",
+                    "personal_beta",
+                    "hybrid",
+                ],
+            )
+
+            population_occurrence = np.isin(
+                occurrence_source,
+                [
+                    "population_fallback",
+                    "hybrid",
+                ],
+            )
+
+            has_personal_evidence = (
+                personal_occurrence
+                | use_personal_magnitude
+            )
+
+            has_population_evidence = (
+                population_occurrence
+                | use_population_magnitude
+                | (frame["magnitude_source"].to_numpy() == "personal_shrunk")
+            )
+
+            frame["profile_source"] = np.select(
+                [
+                    has_personal_evidence & has_population_evidence,
+                    has_personal_evidence,
+                    has_population_evidence,
+                ],
+                [
+                    "hybrid",
+                    "personal",
+                    "population_fallback",
+                ],
+                default="unavailable",
+            )
+
+            high_confidence = (
+                (personal_occurrence_events >= 20)
+                & (personal_magnitude_days >= 20)
+            )
+
+            medium_confidence = (
+                (personal_occurrence_events >= MIN_PERSONAL_OCCURRENCE_DAYS)
+                | (personal_magnitude_days >= MIN_PERSONAL_MAGNITUDE_SAMPLES)
+            )
+
+        else:
+
+            frame["profile_source"] = (
+                frame["magnitude_source"]
+            )
+
+            high_confidence = (
+                personal_magnitude_days >= 20
+            )
+
+            medium_confidence = (
+                personal_magnitude_days
+                >= MIN_PERSONAL_MAGNITUDE_SAMPLES
+            )
+
+        frame["profile_confidence"] = np.select(
+            [
+                high_confidence,
+                medium_confidence,
+            ],
+            [
+                "high",
+                "medium",
+            ],
+            default="low",
+        )
+
+        profile_frames.append(frame)
+
+        if (
+            feature_number % 25 == 0
+            or feature_number == len(features)
+        ):
+
+            LOGGER.info(
+                "Profiled %d/%d features.",
+                feature_number,
+                len(features),
+            )
+
+    if not profile_frames:
+        raise RuntimeError(
+            "No feature profiles were constructed."
+        )
+
+    profiles = pd.concat(
+        profile_frames,
+        ignore_index=True,
+    )
+
+    if profiles.duplicated(
+        ["user_id", "feature"]
+    ).any():
+        raise RuntimeError(
+            "Duplicate user-feature profiles."
+        )
+
+    expected_rows = (
+        len(users) * len(features)
+    )
 
     if len(profiles) != expected_rows:
         raise RuntimeError(
-            f"Expected {expected_rows} profile rows, got {len(profiles)}."
+            f"Profile coverage mismatch: "
+            f"{len(profiles)} != {expected_rows}"
         )
-    if profiles.duplicated(["user_id", "feature"]).any():
-        raise RuntimeError("Duplicate user-feature profile records found.")
 
-    numeric_columns = profiles.select_dtypes(include=[np.number]).columns
-    if not np.isfinite(profiles[numeric_columns].to_numpy(dtype=np.float64)).all():
-        raise ValueError("Generated profile contains non-finite statistics.")
+    LOGGER.info(
+        "Built %s user-feature profiles for %s users.",
+        f"{len(profiles):,}",
+        f"{len(users):,}",
+    )
 
     return profiles
 
 
-def _write_outputs(
-    profiles: pd.DataFrame,
+# ============================================================================
+# MAGNITUDE DEVIATION
+# ============================================================================
+
+def calculate_magnitude_deviation(
+    values: np.ndarray,
+    q05: np.ndarray,
+    q25: np.ndarray,
+    median: np.ndarray,
+    q75: np.ndarray,
+    q95: np.ndarray,
+    feature: str,
+) -> np.ndarray:
+    """Return a bounded, continuous robust deviation from the profile median.
+
+    Counts use a one-count step on the log1p scale as a scale lower bound,
+    preventing a 1->2 change from receiving an extreme score when all Train
+    positives equal one. Scores are nonzero for deviations inside q05..q95.
+    """
+    values = np.asarray(values, dtype=float)
+    q05, q25, median, q75, q95 = [
+        np.asarray(item, dtype=float)
+        for item in (q05, q25, median, q75, q95)
+    ]
+
+    result = np.full(values.shape, np.nan, dtype=float)
+    valid = (
+        np.isfinite(values)
+        & np.isfinite(q05)
+        & np.isfinite(q25)
+        & np.isfinite(median)
+        & np.isfinite(q75)
+        & np.isfinite(q95)
+    )
+    if not valid.any():
+        return result
+
+    x = values[valid]
+    q05v, q25v, medv, q75v, q95v = [
+        item[valid] for item in (q05, q25, median, q75, q95)
+    ]
+
+    if feature in SIGNED_FEATURES:
+        tx, t05, t25, tmed, t75, t95 = x, q05v, q25v, medv, q75v, q95v
+        discrete = False
+    else:
+        if (
+            (x < 0).any()
+            or any((item < 0).any() for item in (q05v, q25v, medv, q75v, q95v))
+        ):
+            raise ValueError(f"Negative value in non-negative feature {feature}.")
+        tx = np.log1p(x)
+        t05, t25, tmed, t75, t95 = [
+            np.log1p(item) for item in (q05v, q25v, medv, q75v, q95v)
+        ]
+        discrete = is_count_feature(feature)
+
+    iqr_scale = np.maximum(t75 - t25, 0.0) / 1.349
+    lower_tail_scale = np.maximum(t25 - t05, 0.0) / 1.645
+    upper_tail_scale = np.maximum(t95 - t75, 0.0) / 1.645
+    scale = np.maximum.reduce((
+        iqr_scale,
+        lower_tail_scale,
+        upper_tail_scale,
+        np.full_like(iqr_scale, MAGNITUDE_SCALE_FLOOR),
+    ))
+
+    if discrete:
+        # A one-count increment is a meaningful but not extreme deviation.
+        one_step = np.log1p(medv + 1.0) - np.log1p(medv)
+        scale = np.maximum(scale, one_step)
+
+    distance = np.abs(tx - tmed)
+    result[valid] = np.minimum(
+        distance / np.maximum(scale, 1e-12),
+        MAGNITUDE_SCORE_CAP,
+    )
+    return result
+
+
+# ============================================================================
+# SAFE ROW MEAN
+# ============================================================================
+
+def safe_row_mean(
+    matrix: np.ndarray,
+) -> np.ndarray:
+
+    valid = np.isfinite(matrix)
+
+    count = valid.sum(axis=1)
+
+    total = np.where(
+        valid,
+        matrix,
+        0.0,
+    ).sum(axis=1)
+
+    return np.divide(
+        total,
+        count,
+        out=np.full(
+            matrix.shape[0],
+            np.nan,
+        ),
+        where=count > 0,
+    )
+
+
+# ============================================================================
+# DAILY PERSONAL SCORING
+# ============================================================================
+
+def calculate_daily_scores(
     panel: pd.DataFrame,
+    profiles: pd.DataFrame,
     features: list[str],
-    overwrite: bool,
-) -> dict[str, Any]:
-    """Write the profile and report atomically without silent overwrites."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+) -> pd.DataFrame:
 
-    output_paths = (PROFILE_OUTPUT_PATH, REPORT_OUTPUT_PATH)
-    existing = [path for path in output_paths if path.exists()]
-    if existing and not overwrite:
-        raise FileExistsError(
-            "Personal profile outputs already exist. To replace them deliberately, "
-            "rerun with --overwrite. Existing files: "
-            + ", ".join(str(path) for path in existing)
-        )
+    """
+    Score observed user-days against frozen Train-derived profiles.
 
-    profile_partial = PROFILE_OUTPUT_PATH.with_name(PROFILE_OUTPUT_PATH.name + ".partial")
-    report_partial = REPORT_OUTPUT_PATH.with_name(REPORT_OUTPUT_PATH.name + ".partial")
-    if profile_partial.exists() or report_partial.exists():
-        raise FileExistsError(
-            "A partial output already exists. Inspect and remove it manually before retrying."
-        )
+    Profiles are never modified during scoring.
+    """
 
-    report: dict[str, Any] = {
-        "project": "InsiderThreatDetection",
-        "dataset": "CERT r5.2",
-        "method": "Train-only per-user feature distribution profiles",
-        "profile_schema_version": 2,
-        "input_panel": str(TRAIN_PANEL_PATH),
-        "preprocessing_report": str(PREPROCESSING_REPORT_PATH),
-        "date_range": {
-            "start": panel["date"].min().date().isoformat(),
-            "end": panel["date"].max().date().isoformat(),
-        },
-        "user_count": int(panel["user_id"].nunique()),
-        "train_user_day_rows": int(len(panel)),
-        "feature_count": int(len(features)),
-        "profile_rows": int(len(profiles)),
-        "quantiles": list(QUANTILES),
-        "all_calendar_days_include_inactive_days": True,
-        "active_day_statistics_conditioned_on_has_observed_events": True,
-        "profile_columns": list(profiles.columns),
-        "labels_loaded": False,
-        "validation_loaded": False,
-        "test_loaded": False,
-        "output_file": str(PROFILE_OUTPUT_PATH),
+    required_profile_columns = {
+        "user_id",
+        "feature",
+        "effective_occurrence_probability",
+        "effective_q05",
+        "effective_q25",
+        "effective_median",
+        "effective_q75",
+        "effective_q95",
+        "profile_source",
+        "profile_confidence",
     }
 
+    missing = (
+        required_profile_columns
+        - set(profiles.columns)
+    )
+
+    if missing:
+        raise ValueError(
+            f"Profiles are missing required columns: "
+            f"{sorted(missing)}"
+        )
+
+    row_count = len(panel)
+
+    users = panel["user_id"].astype(str)
+
+    observed = (
+        panel["has_observed_events"]
+        .to_numpy(dtype=bool)
+    )
+
+    indexed_profiles = {
+        feature: group.set_index(
+            "user_id"
+        ).reindex(users)
+
+        for feature, group in profiles.groupby(
+            "feature",
+            sort=False,
+            observed=True,
+        )
+    }
+
+    occurrence_family_sums: dict[tuple[str, str], np.ndarray] = {}
+    occurrence_family_counts: dict[tuple[str, str], np.ndarray] = {}
+    magnitude_family_sums: dict[tuple[str, str], np.ndarray] = {}
+    magnitude_family_counts: dict[tuple[str, str], np.ndarray] = {}
+
+    family_keys = {
+        (feature_group(feature), feature_family(feature))
+        for feature in features
+        if not is_calendar_feature(feature)
+    }
+    families_by_group = {
+        group: sorted(key[1] for key in family_keys if key[0] == group)
+        for group in FEATURE_GROUPS
+    }
+    raw_group_weights = {
+        group: float(np.sqrt(len(families_by_group[group])))
+        for group in FEATURE_GROUPS
+    }
+    group_weight_total = sum(raw_group_weights.values())
+    group_weights = {
+        group: raw_group_weights[group] / group_weight_total
+        for group in FEATURE_GROUPS
+    }
+
+    population_fallback_count = np.zeros(
+        row_count,
+        dtype=np.int32,
+    )
+
+    hybrid_profile_count = np.zeros(
+        row_count,
+        dtype=np.int32,
+    )
+
+    low_confidence_count = np.zeros(
+        row_count,
+        dtype=np.int32,
+    )
+
+    unsupported_count = np.zeros(
+        row_count,
+        dtype=np.int32,
+    )
+
+    per_feature_occurrence = {}
+    per_feature_magnitude = {}
+
+    for feature in features:
+
+        if is_calendar_feature(feature):
+            continue
+
+        if feature not in indexed_profiles:
+
+            unsupported_count += observed.astype(
+                np.int32
+            )
+
+            continue
+
+        values = panel[feature].to_numpy(
+            dtype=float,
+            copy=False,
+        )
+
+        occurrence_mask, magnitude_mask = (
+            feature_applicability_masks(
+                panel,
+                feature,
+                values,
+            )
+        )
+
+        scoring_occurrence_mask = (
+            occurrence_mask & observed
+        )
+
+        scoring_magnitude_mask = (
+            magnitude_mask & observed
+        )
+
+        group_name = feature_group(feature)
+        family_key = (group_name, feature_family(feature))
+        if family_key not in occurrence_family_sums:
+            occurrence_family_sums[family_key] = np.zeros(row_count, dtype=float)
+            occurrence_family_counts[family_key] = np.zeros(row_count, dtype=np.int32)
+            magnitude_family_sums[family_key] = np.zeros(row_count, dtype=float)
+            magnitude_family_counts[family_key] = np.zeros(row_count, dtype=np.int32)
+
+        profile = indexed_profiles[feature]
+
+        feature_occurrence_scores = np.full(
+            row_count,
+            np.nan,
+            dtype=float,
+        )
+
+        feature_magnitude_scores = np.full(
+            row_count,
+            np.nan,
+            dtype=float,
+        )
+
+        # ----------------------------------------------------
+        # OCCURRENCE SCORE
+        # ----------------------------------------------------
+
+        if is_count_feature(feature):
+
+            probability = pd.to_numeric(
+                profile[
+                    "effective_occurrence_probability"
+                ],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+
+            valid_occurrence = (
+                scoring_occurrence_mask
+                & np.isfinite(probability)
+            )
+
+            if valid_occurrence.any():
+
+                p = np.clip(
+                    probability[valid_occurrence],
+                    OCCURRENCE_MIN_PROBABILITY,
+                    OCCURRENCE_MAX_PROBABILITY,
+                )
+
+                event_probability = np.where(
+                    values[valid_occurrence] > 0,
+                    p,
+                    1.0 - p,
+                )
+
+                scores = np.minimum(
+                    -np.log(event_probability),
+                    OCCURRENCE_NLL_CAP,
+                )
+
+                occurrence_family_sums[family_key][valid_occurrence] += scores
+                occurrence_family_counts[family_key][valid_occurrence] += 1
+
+                feature_occurrence_scores[
+                    valid_occurrence
+                ] = scores
+
+        # ----------------------------------------------------
+        # MAGNITUDE SCORE
+        # ----------------------------------------------------
+
+        q05 = pd.to_numeric(
+            profile["effective_q05"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+
+        q25 = pd.to_numeric(
+            profile["effective_q25"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+
+        median = pd.to_numeric(
+            profile["effective_median"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+
+        q75 = pd.to_numeric(
+            profile["effective_q75"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+
+        q95 = pd.to_numeric(
+            profile["effective_q95"],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+
+        valid_magnitude = (
+            scoring_magnitude_mask
+            & np.isfinite(values)
+            & np.isfinite(q05)
+            & np.isfinite(q25)
+            & np.isfinite(median)
+            & np.isfinite(q75)
+            & np.isfinite(q95)
+        )
+
+        if valid_magnitude.any():
+
+            scores = calculate_magnitude_deviation(
+                values[valid_magnitude],
+                q05[valid_magnitude],
+                q25[valid_magnitude],
+                median[valid_magnitude],
+                q75[valid_magnitude],
+                q95[valid_magnitude],
+                feature,
+            )
+
+            finite = np.isfinite(scores)
+
+            positions = (
+                np.flatnonzero(valid_magnitude)[finite]
+            )
+
+            magnitude_family_sums[family_key][positions] += scores[finite]
+            magnitude_family_counts[family_key][positions] += 1
+
+            feature_magnitude_scores[positions] = (
+                scores[finite]
+            )
+
+        # ----------------------------------------------------
+        # PROFILE EVIDENCE DIAGNOSTICS
+        # ----------------------------------------------------
+
+        applies = (
+            observed
+            & (occurrence_mask | magnitude_mask)
+        )
+
+        source = (
+            profile["profile_source"]
+            .astype("string")
+            .fillna("unavailable")
+            .to_numpy()
+        )
+
+        confidence = (
+            profile["profile_confidence"]
+            .astype("string")
+            .fillna("low")
+            .to_numpy()
+        )
+
+        population_fallback_count += (
+            applies
+            & (source == "population_fallback")
+        ).astype(np.int32)
+
+        hybrid_profile_count += (
+            applies
+            & (source == "hybrid")
+        ).astype(np.int32)
+
+        low_confidence_count += (
+            applies
+            & (confidence == "low")
+        ).astype(np.int32)
+
+        has_score = (
+            np.isfinite(feature_occurrence_scores)
+            | np.isfinite(feature_magnitude_scores)
+        )
+
+        unsupported_count += (
+            applies & ~has_score
+        ).astype(np.int32)
+
+        per_feature_occurrence[feature] = (
+            feature_occurrence_scores
+        )
+
+        per_feature_magnitude[feature] = (
+            feature_magnitude_scores
+        )
+
+    # --------------------------------------------------------
+    # BUILD DAILY OUTPUT
+    # --------------------------------------------------------
+
+    output = panel[
+        [
+            "user_id",
+            "date",
+            "has_observed_events",
+        ]
+    ].copy()
+
+    occurrence_columns = []
+    magnitude_columns = []
+    occurrence_group_values: dict[str, np.ndarray] = {}
+    magnitude_group_values: dict[str, np.ndarray] = {}
+
+    for group_name in FEATURE_GROUPS:
+        family_occurrence_values = []
+        family_magnitude_values = []
+
+        for family_name in families_by_group[group_name]:
+            key = (group_name, family_name)
+            if key not in occurrence_family_sums:
+                continue
+
+            occ = np.divide(
+                occurrence_family_sums[key],
+                occurrence_family_counts[key],
+                out=np.full(row_count, np.nan),
+                where=occurrence_family_counts[key] > 0,
+            )
+            mag = np.divide(
+                magnitude_family_sums[key],
+                magnitude_family_counts[key],
+                out=np.full(row_count, np.nan),
+                where=magnitude_family_counts[key] > 0,
+            )
+            family_occurrence_values.append(occ)
+            family_magnitude_values.append(mag)
+
+        occurrence_group = (
+            safe_row_mean(np.column_stack(family_occurrence_values))
+            if family_occurrence_values
+            else np.full(row_count, np.nan)
+        )
+        magnitude_group = (
+            safe_row_mean(np.column_stack(family_magnitude_values))
+            if family_magnitude_values
+            else np.full(row_count, np.nan)
+        )
+
+        occurrence_group_values[group_name] = occurrence_group
+        magnitude_group_values[group_name] = magnitude_group
+
+        occurrence_column = f"occurrence_{group_name}"
+        magnitude_column = f"magnitude_{group_name}"
+        output[occurrence_column] = occurrence_group
+        output[magnitude_column] = magnitude_group
+        occurrence_columns.append(occurrence_column)
+        magnitude_columns.append(magnitude_column)
+
+    def fixed_weight_group_score(
+        group_values: dict[str, np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        weighted_total = np.zeros(row_count, dtype=float)
+        available_weight = np.zeros(row_count, dtype=float)
+        for group_name, group_score in group_values.items():
+            valid_group = np.isfinite(group_score)
+            weight = group_weights[group_name]
+            weighted_total += np.where(valid_group, group_score * weight, 0.0)
+            available_weight += valid_group.astype(float) * weight
+        # Do not renormalize sparse days to 100%: a single available group
+        # cannot dominate the final score. Coverage is reported separately.
+        score = np.where(available_weight > 0, weighted_total, np.nan)
+        return score, available_weight
+
+    output["occurrence_raw"], output["occurrence_group_coverage"] = (
+        fixed_weight_group_score(occurrence_group_values)
+    )
+    output["magnitude_raw"], output["magnitude_group_coverage"] = (
+        fixed_weight_group_score(magnitude_group_values)
+    )
+
+    output[
+        "population_fallback_feature_count"
+    ] = population_fallback_count
+
+    output[
+        "hybrid_profile_feature_count"
+    ] = hybrid_profile_count
+
+    output[
+        "low_confidence_feature_count"
+    ] = low_confidence_count
+
+    output[
+        "unsupported_feature_count"
+    ] = unsupported_count
+
+    # Per-feature scores provide traceable evidence.
+    for feature, scores in per_feature_occurrence.items():
+
+        output[
+            f"feature_occurrence__{feature}"
+        ] = scores
+
+    for feature, scores in per_feature_magnitude.items():
+
+        output[
+            f"feature_magnitude__{feature}"
+        ] = scores
+
+    # No observed activity means no daily behavioral score.
+    score_columns = (
+        occurrence_columns
+        + magnitude_columns
+        + [
+            "occurrence_raw",
+            "magnitude_raw",
+        ]
+    )
+
+    output.loc[
+        ~observed,
+        score_columns,
+    ] = np.nan
+
+    missing_active = (
+        observed
+        & output[
+            [
+                "occurrence_raw",
+                "magnitude_raw",
+            ]
+        ].isna().all(axis=1).to_numpy()
+    )
+
+    if missing_active.any():
+
+        examples = output.loc[
+            missing_active,
+            ["user_id", "date"],
+        ].head(10).to_dict("records")
+
+        raise RuntimeError(
+            f"{int(missing_active.sum())} observed user-days "
+            "have no usable profile evidence. "
+            f"Examples: {examples}"
+        )
+
+    return output
+
+
+# ============================================================================
+# EMPIRICAL PERCENTILE CALIBRATION
+# ============================================================================
+
+def empirical_percentile(
+    values: np.ndarray,
+    reference: np.ndarray,
+) -> np.ndarray:
+
+    values = np.asarray(
+        values,
+        dtype=float,
+    )
+
+    reference = np.sort(
+        np.asarray(
+            reference,
+            dtype=float,
+        )[np.isfinite(reference)]
+    )
+
+    if reference.size == 0:
+        raise ValueError(
+            "Cannot calibrate against an empty Validation reference."
+        )
+
+    result = np.full(
+        values.shape,
+        np.nan,
+        dtype=float,
+    )
+
+    valid = np.isfinite(values)
+
+    left = np.searchsorted(
+        reference,
+        values[valid],
+        side="left",
+    )
+
+    right = np.searchsorted(
+        reference,
+        values[valid],
+        side="right",
+    )
+
+    result[valid] = (
+        (left + right)
+        / (2.0 * reference.size)
+    )
+
+    return result
+
+
+def _calibrate_channel_by_user(
+    validation: pd.DataFrame,
+    target: pd.DataFrame,
+    channel: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calibrate with frozen Validation ranks and shrunk user-specific ranks."""
+    global_reference = validation[channel].to_numpy(dtype=float)
+    valid_global = global_reference[np.isfinite(global_reference)]
+    if not valid_global.size:
+        return (
+            np.full(len(validation), np.nan),
+            np.full(len(target), np.nan),
+        )
+
+    validation_global = empirical_percentile(global_reference, valid_global)
+    target_global = empirical_percentile(
+        target[channel].to_numpy(dtype=float), valid_global
+    )
+
+    user_references: dict[str, np.ndarray] = {}
+    for user_id, group in validation.groupby("user_id", sort=False, observed=True):
+        values = group[channel].to_numpy(dtype=float)
+        values = values[np.isfinite(values)]
+        if values.size >= MIN_USER_CALIBRATION_WINDOWS:
+            user_references[str(user_id)] = np.sort(values)
+
+    def blend(frame: pd.DataFrame, global_rank: np.ndarray) -> np.ndarray:
+        output = global_rank.copy()
+        users = frame["user_id"].astype(str).to_numpy()
+        raw_values = frame[channel].to_numpy(dtype=float)
+        valid = np.isfinite(raw_values)
+        for user_id in pd.unique(users[valid]):
+            ref = user_references.get(str(user_id))
+            if ref is None or ref.size < MIN_USER_CALIBRATION_WINDOWS:
+                continue
+            positions = np.flatnonzero(valid & (users == user_id))
+            personal_rank = empirical_percentile(raw_values[positions], ref)
+            weight = ref.size / (ref.size + USER_CALIBRATION_PRIOR_STRENGTH)
+            output[positions] = (
+                weight * personal_rank
+                + (1.0 - weight) * global_rank[positions]
+            )
+        output[~valid] = np.nan
+        return output
+
+    return blend(validation, validation_global), blend(target, target_global)
+
+
+def calibrate_daily_scores(
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    validation = validation.copy()
+    test = test.copy()
+
+    for channel in ("occurrence_raw", "magnitude_raw"):
+        validation_rank, test_rank = _calibrate_channel_by_user(
+            validation, test, channel
+        )
+        validation[f"{channel}_percentile"] = validation_rank
+        test[f"{channel}_percentile"] = test_rank
+
+    for frame in (validation, test):
+        occurrence = frame["occurrence_raw_percentile"].to_numpy(dtype=float)
+        magnitude = frame["magnitude_raw_percentile"].to_numpy(dtype=float)
+        occurrence_valid = np.isfinite(occurrence)
+        magnitude_valid = np.isfinite(magnitude)
+
+        weighted_sum = (
+            OCCURRENCE_WEIGHT * np.where(occurrence_valid, occurrence, 0.0)
+            + MAGNITUDE_WEIGHT * np.where(magnitude_valid, magnitude, 0.0)
+        )
+        available_weight = (
+            OCCURRENCE_WEIGHT * occurrence_valid.astype(float)
+            + MAGNITUDE_WEIGHT * magnitude_valid.astype(float)
+        )
+        frame["personal_daily_score"] = np.divide(
+            weighted_sum,
+            available_weight,
+            out=np.full(len(frame), np.nan),
+            where=available_weight > 0,
+        )
+
+        observed = frame["has_observed_events"].to_numpy(dtype=bool)
+        if frame.loc[observed, "personal_daily_score"].isna().any():
+            raise RuntimeError("Daily score fusion failed for an observed day.")
+        frame.loc[~observed, "personal_daily_score"] = np.nan
+
+    return validation, test
+
+
+# ============================================================================
+# SEVEN-DAY TEMPORAL WINDOWS
+# ============================================================================
+
+def build_temporal_windows(
+    daily_scores: pd.DataFrame,
+) -> pd.DataFrame:
+
+    records = []
+
+    for user_id, user_frame in daily_scores.groupby(
+        "user_id",
+        sort=False,
+        observed=True,
+    ):
+
+        user_frame = (
+            user_frame.sort_values(
+                "date",
+                kind="mergesort",
+            )
+            .reset_index(drop=True)
+        )
+
+        dates = user_frame[
+            "date"
+        ].to_numpy(dtype="datetime64[ns]")
+
+        scores = user_frame[
+            "personal_daily_score"
+        ].to_numpy(dtype=float)
+
+        if len(user_frame) < WINDOW_SIZE:
+            continue
+
+        gaps = (
+            np.diff(dates)
+            .astype("timedelta64[D]")
+            .astype(int)
+        )
+
+        if (gaps != 1).any():
+            raise ValueError(
+                f"Non-contiguous daily panel for user {user_id}."
+            )
+
+        for end in range(
+            WINDOW_SIZE - 1,
+            len(user_frame),
+        ):
+
+            start = end - WINDOW_SIZE + 1
+
+            sample = scores[
+                start:end + 1
+            ]
+
+            sample = sample[
+                np.isfinite(sample)
+            ]
+
+            if sample.size:
+
+                maximum = float(
+                    sample.max()
+                )
+
+                mean = float(
+                    sample.mean()
+                )
+
+                score = (
+                    WINDOW_MAX_WEIGHT * maximum
+                    + WINDOW_MEAN_WEIGHT * mean
+                )
+
+            else:
+
+                maximum = np.nan
+                mean = np.nan
+                score = np.nan
+
+            records.append({
+                "user_id": str(user_id),
+
+                "window_start_date": pd.Timestamp(
+                    dates[start]
+                ),
+
+                "window_end_date": pd.Timestamp(
+                    dates[end]
+                ),
+
+                "window_max_daily_score": maximum,
+                "window_mean_daily_score": mean,
+                "personal_window_score": score,
+            })
+
+    result = pd.DataFrame.from_records(
+        records
+    )
+
+    if result.empty:
+        raise RuntimeError(
+            "No temporal windows were generated."
+        )
+
+    return result
+
+
+# ============================================================================
+# VALIDATION-ONLY THRESHOLDS
+# ============================================================================
+
+def build_validation_thresholds(
+    validation_windows: pd.DataFrame,
+) -> dict[str, float]:
+
+    scores = validation_windows[
+        "personal_window_score"
+    ].to_numpy(dtype=float)
+
+    scores = scores[
+        np.isfinite(scores)
+    ]
+
+    if not scores.size:
+        raise ValueError(
+            "No valid Validation window scores."
+        )
+
+    return {
+        f"q{quantile * 100:g}": float(
+            np.quantile(scores, quantile)
+        )
+        for quantile in ALERT_QUANTILES
+    }
+
+
+def apply_thresholds(
+    windows: pd.DataFrame,
+    thresholds: dict[str, float],
+) -> pd.DataFrame:
+
+    result = windows.copy()
+
+    scores = result[
+        "personal_window_score"
+    ].to_numpy(dtype=float)
+
+    for name, threshold in thresholds.items():
+
+        result[f"alert_{name}"] = (
+            np.isfinite(scores)
+            & (scores >= threshold)
+        )
+
+    return result
+
+
+# ============================================================================
+# REPORTING HELPERS
+# ============================================================================
+
+def distribution_summary(
+    values: pd.Series,
+) -> dict[str, Any]:
+
+    numeric = (
+        pd.to_numeric(
+            values,
+            errors="coerce",
+        )
+        .dropna()
+    )
+
+    if numeric.empty:
+        return {"count": 0}
+
+    quantiles = numeric.quantile([
+        0.50,
+        0.90,
+        0.95,
+        0.99,
+    ])
+
+    return {
+        "count": int(numeric.size),
+
+        "mean": float(
+            numeric.mean()
+        ),
+
+        "std": float(
+            numeric.std(ddof=0)
+        ),
+
+        "median": float(
+            quantiles.loc[0.50]
+        ),
+
+        "q90": float(
+            quantiles.loc[0.90]
+        ),
+
+        "q95": float(
+            quantiles.loc[0.95]
+        ),
+
+        "q99": float(
+            quantiles.loc[0.99]
+        ),
+
+        "maximum": float(
+            numeric.max()
+        ),
+    }
+
+
+def json_safe(value: Any) -> Any:
+
+    if isinstance(value, dict):
+
+        return {
+            str(key): json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+
+        return [
+            json_safe(item)
+            for item in value
+        ]
+
+    if isinstance(value, np.integer):
+        return int(value)
+
+    if isinstance(value, np.floating):
+
+        return (
+            float(value)
+            if np.isfinite(value)
+            else None
+        )
+
+    if isinstance(value, np.bool_):
+        return bool(value)
+
+    if value is pd.NA:
+        return None
+
+    if isinstance(value, float) and np.isnan(value):
+        return None
+
+    return value
+
+
+# ============================================================================
+# SAFE OUTPUT WRITING
+# ============================================================================
+
+def save_frame(
+    frame: pd.DataFrame,
+    path: Path,
+    overwrite: bool,
+) -> None:
+
+    if path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output already exists: {path}. "
+            "Use --overwrite explicitly."
+        )
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary = path.with_name(
+        path.name + ".partial"
+    )
+
+    if temporary.exists():
+        raise FileExistsError(
+            f"Temporary output already exists: {temporary}"
+        )
+
     try:
-        profiles.to_csv(
-            profile_partial,
+
+        frame.to_csv(
+            temporary,
             index=False,
             compression="gzip",
+            date_format="%Y-%m-%d",
             float_format="%.10g",
         )
-        with report_partial.open("w", encoding="utf-8") as file:
-            json.dump(report, file, indent=2, ensure_ascii=False)
 
-        profile_partial.replace(PROFILE_OUTPUT_PATH)
-        report_partial.replace(REPORT_OUTPUT_PATH)
+        temporary.replace(path)
+
     except Exception:
-        profile_partial.unlink(missing_ok=True)
-        report_partial.unlink(missing_ok=True)
+
+        temporary.unlink(
+            missing_ok=True
+        )
+
         raise
 
-    return report
 
+def save_json(
+    data: dict[str, Any],
+    path: Path,
+    overwrite: bool,
+) -> None:
 
-def run(overwrite: bool = False) -> dict[str, Any]:
-    """Build personal profiles and return a reproducibility report."""
-    features = _load_feature_manifest(PREPROCESSING_REPORT_PATH)
-    LOGGER.info("Retained features: %d", len(features))
+    if path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output already exists: {path}. "
+            "Use --overwrite explicitly."
+        )
 
-    panel = _load_train_panel(TRAIN_PANEL_PATH, features)
-    LOGGER.info(
-        "Loaded Train panel: %d rows, %d users, dates %s to %s",
-        len(panel),
-        panel["user_id"].nunique(),
-        panel["date"].min().date(),
-        panel["date"].max().date(),
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
     )
 
-    profiles = _build_profiles(panel, features)
-    report = _write_outputs(profiles, panel, features, overwrite)
+    temporary = path.with_name(
+        path.name + ".partial"
+    )
 
-    print("\n" + "=" * 68)
-    print("PERSONAL BEHAVIORAL PROFILE BUILD COMPLETED")
-    print("=" * 68)
-    print(f"Users: {report['user_count']:,}")
-    print(f"Features per user: {report['feature_count']:,}")
-    print(f"Profile records: {report['profile_rows']:,}")
-    print(f"Train date range: {report['date_range']['start']} -> {report['date_range']['end']}")
-    print("All-calendar and active-day statistics: saved")
-    print("Labels loaded: no")
-    print("Validation loaded: no")
-    print("Test loaded: no")
-    print(f"Profiles: {PROFILE_OUTPUT_PATH}")
-    print(f"Report: {REPORT_OUTPUT_PATH}")
+    if temporary.exists():
+        raise FileExistsError(
+            f"Temporary output already exists: {temporary}"
+        )
 
-    example = profiles.loc[profiles["feature"].eq("hour_04_count")].head(10)
-    if not example.empty:
-        print("\nExample personal profiles: hour_04_count")
-        print(example.to_string(index=False))
+    try:
+
+        with temporary.open(
+            "w",
+            encoding="utf-8",
+        ) as stream:
+
+            json.dump(
+                json_safe(data),
+                stream,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+
+        temporary.replace(path)
+
+    except Exception:
+
+        temporary.unlink(
+            missing_ok=True
+        )
+
+        raise
+
+
+# ============================================================================
+# OUTPUT VALIDATION
+# ============================================================================
+
+def validate_daily_scores(
+    frame: pd.DataFrame,
+    split_name: str,
+) -> None:
+
+    required = {
+        "user_id",
+        "date",
+        "has_observed_events",
+        "occurrence_raw",
+        "magnitude_raw",
+        "personal_daily_score",
+    }
+
+    missing = (
+        required - set(frame.columns)
+    )
+
+    if missing:
+        raise RuntimeError(
+            f"{split_name} output missing columns: "
+            f"{sorted(missing)}"
+        )
+
+    observed = frame[
+        "has_observed_events"
+    ].to_numpy(dtype=bool)
+
+    scores = frame[
+        "personal_daily_score"
+    ].to_numpy(dtype=float)
+
+    if not np.isfinite(scores[observed]).all():
+        raise RuntimeError(
+            f"{split_name} has observed days without scores."
+        )
+
+    if not np.isnan(scores[~observed]).all():
+        raise RuntimeError(
+            f"{split_name} inactive days unexpectedly have scores."
+        )
+
+    if (
+        (scores[observed] < 0)
+        | (scores[observed] > 1)
+    ).any():
+
+        raise RuntimeError(
+            f"{split_name} scores are outside [0, 1]."
+        )
+
+
+# ============================================================================
+# MAIN PIPELINE
+# ============================================================================
+
+def run(
+    overwrite: bool = False,
+) -> dict[str, Any]:
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    output_paths = [
+        PROFILE_PATH,
+        VALIDATION_DAILY_PATH,
+        TEST_DAILY_PATH,
+        VALIDATION_WINDOWS_PATH,
+        TEST_WINDOWS_PATH,
+        REPORT_PATH,
+    ]
+
+    if not overwrite:
+
+        existing = [
+            str(path)
+            for path in output_paths
+            if path.exists()
+        ]
+
+        if existing:
+
+            raise FileExistsError(
+                "Existing Personal Profile outputs found. "
+                "Use --overwrite to replace them:\n"
+                + "\n".join(existing)
+            )
+
+    # --------------------------------------------------------
+    # FEATURE MANIFEST
+    # --------------------------------------------------------
+
+    features = load_feature_manifest()
+
+    behavioral_features = [
+        feature
+        for feature in features
+        if not is_calendar_feature(feature)
+    ]
+
+    if not behavioral_features:
+        raise ValueError(
+            "No behavioral features in retained_features."
+        )
+
+    # --------------------------------------------------------
+    # TRAIN: PROFILE CONSTRUCTION
+    # --------------------------------------------------------
+
+    train = load_panel(
+        TRAIN_PANEL,
+        features,
+        TRAIN_START,
+        TRAIN_END,
+    )
+
+    profiles = build_personal_profiles(
+        train,
+        behavioral_features,
+    )
+
+    train_summary = {
+        "rows": int(len(train)),
+
+        "users": int(
+            train["user_id"].nunique()
+        ),
+
+        "date_start": TRAIN_START,
+        "date_end": TRAIN_END,
+
+        "manifest_features": int(
+            len(features)
+        ),
+
+        "behavioral_features": int(
+            len(behavioral_features)
+        ),
+
+        "profile_rows": int(
+            len(profiles)
+        ),
+    }
+
+    del train
+
+    # --------------------------------------------------------
+    # VALIDATION: FROZEN TRAIN PROFILES
+    # --------------------------------------------------------
+
+    validation = load_panel(
+        VALIDATION_PANEL,
+        features,
+        VALIDATION_START,
+        VALIDATION_END,
+    )
+
+    validation_daily = calculate_daily_scores(
+        validation,
+        profiles,
+        behavioral_features,
+    )
+
+    del validation
+
+    # --------------------------------------------------------
+    # TEST: FROZEN TRAIN PROFILES
+    # --------------------------------------------------------
+
+    test = load_panel(
+        TEST_PANEL,
+        features,
+        TEST_START,
+        TEST_END,
+    )
+
+    test_daily = calculate_daily_scores(
+        test,
+        profiles,
+        behavioral_features,
+    )
+
+    del test
+
+    # --------------------------------------------------------
+    # VALIDATION-ONLY CALIBRATION
+    # --------------------------------------------------------
+
+    validation_daily, test_daily = (
+        calibrate_daily_scores(
+            validation_daily,
+            test_daily,
+        )
+    )
+
+    validate_daily_scores(
+        validation_daily,
+        "Validation",
+    )
+
+    validate_daily_scores(
+        test_daily,
+        "Test",
+    )
+
+    # --------------------------------------------------------
+    # TEMPORAL WINDOWS
+    # --------------------------------------------------------
+
+    validation_windows = (
+        build_temporal_windows(
+            validation_daily
+        )
+    )
+
+    test_windows = (
+        build_temporal_windows(
+            test_daily
+        )
+    )
+
+    # Thresholds are derived exclusively from Validation.
+    thresholds = build_validation_thresholds(
+        validation_windows
+    )
+
+    validation_windows = apply_thresholds(
+        validation_windows,
+        thresholds,
+    )
+
+    test_windows = apply_thresholds(
+        test_windows,
+        thresholds,
+    )
+
+    # --------------------------------------------------------
+    # PROFILE DISTRIBUTIONS
+    # --------------------------------------------------------
+
+    profile_source_counts = {
+        str(key): int(value)
+
+        for key, value in profiles[
+            "profile_source"
+        ].value_counts(
+            dropna=False
+        ).items()
+    }
+
+    confidence_counts = {
+        str(key): int(value)
+
+        for key, value in profiles[
+            "profile_confidence"
+        ].value_counts(
+            dropna=False
+        ).items()
+    }
+
+    feature_counts = {
+        group: int(
+            sum(
+                feature_group(feature) == group
+                for feature in behavioral_features
+            )
+        )
+
+        for group in FEATURE_GROUPS
+    }
+
+    # --------------------------------------------------------
+    # SAVE OUTPUTS
+    # --------------------------------------------------------
+
+    save_frame(
+        profiles,
+        PROFILE_PATH,
+        overwrite,
+    )
+
+    save_frame(
+        validation_daily,
+        VALIDATION_DAILY_PATH,
+        overwrite,
+    )
+
+    save_frame(
+        test_daily,
+        TEST_DAILY_PATH,
+        overwrite,
+    )
+
+    save_frame(
+        validation_windows,
+        VALIDATION_WINDOWS_PATH,
+        overwrite,
+    )
+
+    save_frame(
+        test_windows,
+        TEST_WINDOWS_PATH,
+        overwrite,
+    )
+
+    # --------------------------------------------------------
+    # REPORT
+    # --------------------------------------------------------
+
+    report = {
+
+        "project": "InsiderThreatDetection",
+
+        "dataset": "CERT r5.2",
+
+        "method": (
+            "Unsupervised Train-only "
+            "user-specific behavioral profiling"
+        ),
+
+        "learning_policy": {
+
+            "personal_profiles_source": "Train only",
+
+            "population_reference_source": "Train only",
+
+            "validation_profile_updates": False,
+
+            "test_profile_updates": False,
+
+            "incident_labels_loaded": False,
+
+            "incident_labels_used": False,
+
+            "online_adaptation": False,
+        },
+
+        "occurrence_policy": {
+
+            "count_occurrence_domain": (
+                "Observed active user-days only; identical eligibility mask "
+                "is used for Train fitting and Validation/Test scoring"
+            ),
+
+            "count_magnitude_domain": (
+                "Positive eligible values only"
+            ),
+
+            "no_evidence_policy": (
+                "Zero-positive personal history uses Train population rate; "
+                "probabilities are bounded to [0.01, 0.99]"
+            ),
+
+            "population_magnitude_minimum_support": (
+                MIN_POPULATION_MAGNITUDE_SAMPLES
+            ),
+
+            "population_prior_strength": (
+                BETA_PRIOR_STRENGTH
+            ),
+        },
+
+        "training": train_summary,
+
+        "features": {
+
+            "manifest_features": len(features),
+
+            "behavioral_features": len(
+                behavioral_features
+            ),
+
+            "feature_counts_by_group": feature_counts,
+
+            "profile_source_counts": (
+                profile_source_counts
+            ),
+
+            "profile_confidence_counts": (
+                confidence_counts
+            ),
+        },
+
+        "scoring": {
+
+            "occurrence_weight": OCCURRENCE_WEIGHT,
+
+            "magnitude_weight": MAGNITUDE_WEIGHT,
+
+            "occurrence_probability_bounds": [
+                OCCURRENCE_MIN_PROBABILITY,
+                OCCURRENCE_MAX_PROBABILITY,
+            ],
+
+            "magnitude_quantile_shrinkage_strength": MAGNITUDE_PRIOR_STRENGTH,
+
+            "magnitude_method": "continuous robust median deviation with discrete count-step floor",
+
+            "feature_aggregation": "within-family mean, then within-group mean, then fixed sqrt-family-count group weights",
+
+            "window_max_mean_weights": [WINDOW_MAX_WEIGHT, WINDOW_MEAN_WEIGHT],
+
+            "daily_score_range": [0.0, 1.0],
+
+            "window_days": WINDOW_SIZE,
+
+            "threshold_calibration_source": (
+                "Validation windows only"
+            ),
+
+            "thresholds": thresholds,
+        },
+
+        "validation": {
+
+            "daily_rows": int(
+                len(validation_daily)
+            ),
+
+            "windows": int(
+                len(validation_windows)
+            ),
+
+            "daily_score_distribution": (
+                distribution_summary(
+                    validation_daily[
+                        "personal_daily_score"
+                    ]
+                )
+            ),
+
+            "window_score_distribution": (
+                distribution_summary(
+                    validation_windows[
+                        "personal_window_score"
+                    ]
+                )
+            ),
+        },
+
+        "test": {
+
+            "daily_rows": int(
+                len(test_daily)
+            ),
+
+            "windows": int(
+                len(test_windows)
+            ),
+
+            "daily_score_distribution": (
+                distribution_summary(
+                    test_daily[
+                        "personal_daily_score"
+                    ]
+                )
+            ),
+
+            "window_score_distribution": (
+                distribution_summary(
+                    test_windows[
+                        "personal_window_score"
+                    ]
+                )
+            ),
+        },
+
+        "outputs": {
+
+            "train_profiles": str(
+                PROFILE_PATH
+            ),
+
+            "validation_daily": str(
+                VALIDATION_DAILY_PATH
+            ),
+
+            "test_daily": str(
+                TEST_DAILY_PATH
+            ),
+
+            "validation_windows": str(
+                VALIDATION_WINDOWS_PATH
+            ),
+
+            "test_windows": str(
+                TEST_WINDOWS_PATH
+            ),
+
+            "report": str(
+                REPORT_PATH
+            ),
+        },
+    }
+
+    save_json(
+        report,
+        REPORT_PATH,
+        overwrite,
+    )
+
+    # --------------------------------------------------------
+    # CONSOLE SUMMARY
+    # --------------------------------------------------------
+
+    print("\n" + "=" * 72)
+    print("PERSONAL PROFILE COMPLETED")
+    print("=" * 72)
+
+    print(
+        f"Train users: {train_summary['users']:,}"
+    )
+
+    print(
+        f"Behavioral features: {len(behavioral_features):,}"
+    )
+
+    print(
+        f"Train profile rows: {len(profiles):,}"
+    )
+
+    print(
+        "Validation daily rows/windows: "
+        f"{len(validation_daily):,} / "
+        f"{len(validation_windows):,}"
+    )
+
+    print(
+        "Test daily rows/windows: "
+        f"{len(test_daily):,} / "
+        f"{len(test_windows):,}"
+    )
+
+    print("\nValidation-only thresholds:")
+
+    for name, value in thresholds.items():
+
+        print(
+            f"  {name}: {value:.8f}"
+        )
+
+    print("\nProfile sources:")
+
+    for name, count in profile_source_counts.items():
+
+        print(
+            f"  {name}: {count:,}"
+        )
+
+    print(
+        "\nIncident labels loaded: NO"
+        " | Test labels used: NO"
+        " | Online adaptation: NO"
+    )
+
+    print(
+        f"Outputs: {OUTPUT_DIR.resolve()}"
+    )
 
     return report
 
 
-def main() -> None:
+# ============================================================================
+# COMMAND-LINE INTERFACE
+# ============================================================================
+
+def parse_args() -> argparse.Namespace:
+
     parser = argparse.ArgumentParser(
-        description="Build label-free personal behavioral profiles from Train data."
+        description=(
+            "Build Train-only personal behavioral profiles "
+            "and score CERT r5.2 panels."
+        )
     )
+
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Replace previously generated personal profile outputs.",
+        help=(
+            "Replace existing Personal Profile outputs."
+        ),
     )
-    args = parser.parse_args()
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s: %(message)s",
+    return parser.parse_args()
+
+
+def main() -> None:
+
+    configure_logging()
+
+    args = parse_args()
+
+    run(
+        overwrite=args.overwrite
     )
-    run(overwrite=args.overwrite)
 
 
 if __name__ == "__main__":
+
     main()

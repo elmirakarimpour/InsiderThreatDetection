@@ -39,15 +39,31 @@ class BiLSTMAutoencoder(nn.Module):
         )
         self.output_layer = nn.Linear(hidden_size * 2, n_features)
 
-    def forward(self, sequences: torch.Tensor) -> torch.Tensor:
+    def encode(self, sequences: torch.Tensor) -> torch.Tensor:
+        """Return the 32-D latent representation without altering reconstruction."""
         if sequences.ndim != 3:
             raise ValueError("Input must have shape (batch, timesteps, features).")
         _, (hidden, _) = self.encoder(sequences)
         # Concatenate the final forward and backward states of the top layer.
-        latent = self.to_latent(torch.cat((hidden[-2], hidden[-1]), dim=1))
-        repeated = self.from_latent(latent).unsqueeze(1).expand(-1, sequences.size(1), -1)
+        return self.to_latent(torch.cat((hidden[-2], hidden[-1]), dim=1))
+
+    def decode(self, latent: torch.Tensor, timesteps: int) -> torch.Tensor:
+        """Decode latent vectors back to a sequence reconstruction."""
+        if latent.ndim != 2:
+            raise ValueError("Latent must have shape (batch, latent_size).")
+        if timesteps < 1:
+            raise ValueError("timesteps must be positive.")
+        repeated = self.from_latent(latent).unsqueeze(1).expand(-1, timesteps, -1)
         decoded, _ = self.decoder(repeated)
         return self.output_layer(decoded)
+
+    def get_latent(self, sequences: torch.Tensor) -> torch.Tensor:
+        """Backward-compatible alias for :meth:`encode`."""
+        return self.encode(sequences)
+
+    def forward(self, sequences: torch.Tensor) -> torch.Tensor:
+        latent = self.encode(sequences)
+        return self.decode(latent, sequences.size(1))
 
     @staticmethod
     def anomaly_scores(sequences: torch.Tensor, reconstruction: torch.Tensor) -> torch.Tensor:
