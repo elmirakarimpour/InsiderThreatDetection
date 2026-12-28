@@ -5,6 +5,7 @@ import json
 from contextlib import ExitStack
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -25,7 +26,7 @@ VALIDATION_RATIO = 0.20
 
 CHUNK_SIZE = 50_000
 
-EXPECTED_TOTAL_ROWS = 973_267
+EXPECTED_TOTAL_ROWS = 1_030_268
 EXPECTED_TOTAL_USERS = 2_000
 EXPECTED_TOTAL_DAYS = 517
 EXPECTED_TOTAL_EVENTS = 79_856_699
@@ -35,28 +36,28 @@ EXPECTED_SPLIT_PROFILE = {
         "start": "2010-01-02",
         "end": "2010-11-07",
         "days": 310,
-        "rows": 599_722,
+        "rows": 616_268,
         "users": 2_000,
         "active_rows": 431_172,
-        "zero_rows": 168_550,
+        "zero_rows": 185_096,
     },
     "validation": {
         "start": "2010-11-08",
         "end": "2011-02-18",
         "days": 103,
-        "rows": 189_455,
-        "users": 1_869,
+        "rows": 206_000,
+        "users": 2_000,
         "active_rows": 132_239,
-        "zero_rows": 57_216,
+        "zero_rows": 73_761,
     },
     "test": {
         "start": "2011-02-19",
         "end": "2011-06-02",
         "days": 104,
-        "rows": 184_090,
-        "users": 1_812,
+        "rows": 208_000,
+        "users": 2_000,
         "active_rows": 130_238,
-        "zero_rows": 53_852,
+        "zero_rows": 77_762,
     },
 }
 
@@ -315,9 +316,9 @@ def _calculate_split_boundaries(
     return boundaries
 
 
-def _check_output_paths() -> list[Path]:
+def _check_output_paths(*, overwrite: bool = False) -> list[Path]:
     """
-    Prevent accidental overwriting of existing split files.
+    Prepare staging paths and prevent unauthorized overwriting.
     """
 
     OUTPUT_DIR.mkdir(
@@ -335,23 +336,31 @@ def _check_output_paths() -> list[Path]:
         for path in final_paths
     ]
 
-    existing_paths = [
-        path
-        for path in final_paths + temporary_paths
-        if path.exists()
+    existing_temporaries = [
+        path for path in temporary_paths if path.exists()
     ]
-
-    if existing_paths:
+    if existing_temporaries:
         existing_list = "\n".join(
-            f" - {path}" for path in existing_paths
+            f" - {path}" for path in existing_temporaries
+        )
+        raise FileExistsError(
+            "Split staging files already exist; inspect them first:\n"
+            f"{existing_list}"
         )
 
+    existing_finals = [
+        path for path in final_paths if path.exists()
+    ]
+    if existing_finals and not overwrite:
+        existing_list = "\n".join(
+            f" - {path}" for path in existing_finals
+        )
         raise FileExistsError(
             "Output files already exist. "
             "No files were overwritten.\n"
             f"{existing_list}\n"
-            "Inspect or manually remove the existing files "
-            "before running the split again."
+            "Pass overwrite=True only after validation has confirmed "
+            "replacement is intended."
         )
 
     return temporary_paths
@@ -448,7 +457,7 @@ def _get_user_overlap(
 # Main chronological splitting pipeline
 # ============================================================
 
-def run_chronological_split() -> dict:
+def run_chronological_split(*, overwrite: bool = False) -> dict:
     """
     Create train, validation, and test files using a
     chronological, date-based split.
@@ -491,7 +500,7 @@ def run_chronological_split() -> dict:
     # 2. Prepare output paths
     # --------------------------------------------------------
 
-    temporary_paths = _check_output_paths()
+    temporary_paths = _check_output_paths(overwrite=overwrite)
 
     temporary_outputs = {
         "train": Path(f"{OUTPUT_FILES['train']}.tmp"),
@@ -539,6 +548,8 @@ def run_chronological_split() -> dict:
 
     total_rows_processed = 0
     total_events_processed = 0
+    previous_chunk_last_date: pd.Timestamp | None = None
+    seen_user_day_hashes: set[int] = set()
 
     required_columns = {
         DATE_COLUMN,
@@ -608,6 +619,19 @@ def run_chronological_split() -> dict:
 
                 dates = dates.dt.normalize()
 
+                if not dates.is_monotonic_increasing:
+                    raise ValueError(
+                        f"Panel dates are not sorted in chunk {chunk_number}."
+                    )
+                if (
+                    previous_chunk_last_date is not None
+                    and dates.iloc[0] < previous_chunk_last_date
+                ):
+                    raise ValueError(
+                        "Panel dates decrease across chunk boundaries."
+                    )
+                previous_chunk_last_date = dates.iloc[-1]
+
                 # Validate user identifiers.
                 user_ids = chunk[USER_COLUMN].astype("string")
 
@@ -622,6 +646,26 @@ def run_chronological_split() -> dict:
                         f"Empty user IDs in chunk "
                         f"{chunk_number}."
                     )
+
+                day_user_hashes = pd.util.hash_pandas_object(
+                    pd.DataFrame(
+                        {
+                            USER_COLUMN: user_ids.astype(str).to_numpy(),
+                            DATE_COLUMN: dates.astype("int64").to_numpy(),
+                        }
+                    ),
+                    index=False,
+                ).to_numpy(dtype=np.uint64)
+                if pd.Series(day_user_hashes).duplicated().any():
+                    raise ValueError(
+                        f"Duplicate user-day rows found in chunk {chunk_number}."
+                    )
+                hash_ints = {int(value) for value in day_user_hashes}
+                if seen_user_day_hashes.intersection(hash_ints):
+                    raise ValueError(
+                        f"Duplicate user-day rows found in chunk {chunk_number}."
+                    )
+                seen_user_day_hashes.update(hash_ints)
 
                 # Parse activity indicators.
                 active_flags = _parse_boolean_column(
@@ -917,6 +961,8 @@ def run_chronological_split() -> dict:
 
             "labels_used_for_splitting": False,
 
+            "answers_directory_accessed": False,
+
             "test_set_status": (
                 "Chronologically isolated; "
                 "must remain untouched during model selection "
@@ -1073,7 +1119,18 @@ def run_chronological_split() -> dict:
 # ============================================================
 
 def main() -> None:
-    run_chronological_split()
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Split the causal daily user panel chronologically."
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace canonical outputs only after validation passes.",
+    )
+    args = parser.parse_args()
+    run_chronological_split(overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

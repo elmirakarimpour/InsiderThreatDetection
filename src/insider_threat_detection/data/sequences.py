@@ -10,6 +10,16 @@ from typing import Iterator
 import numpy as np
 import pandas as pd
 
+from insider_threat_detection.data.feature_engineering import (
+    CausalUserHistory,
+    DAILY_METADATA_COLUMNS,
+    HISTORY_DEVIATION_COLUMNS,
+    MIN_PERSONAL_HISTORY_DAYS,
+    SOURCE_ORDER,
+    load_source_availability_from_report,
+    source_availability_for_day,
+)
+
 
 def _read_date_column(values: pd.Series, *, source: str) -> pd.Series:
     dates = pd.to_datetime(values, errors="coerce").dt.normalize()
@@ -92,21 +102,23 @@ def complete_daily_user_panel_file(
     date_column: str = "date",
     observed_column: str = "has_observed_events",
     weekend_days: tuple[int, ...] = (5, 6),
+    source_availability: dict[str, set[pd.Timestamp]] | None = None,
     overwrite: bool = False,
 ) -> dict[str, int | float | str]:
-    """Fill internal no-event calendar days per user and write a compressed panel.
+    """Causally complete active user-day features into a calendar-day panel.
 
-    Each user's calendar is limited to their first and last observed event dates.
-    Missing internal user-days receive zero for event-derived features and
-    ``has_observed_events=0``. Original active user-days receive 1.
+    At the end of each calendar day t, every user observed on or before t has a
+    row: active rows keep their event-derived values, and previously observed
+    users without events on t receive a zero-activity row with explicit metadata
+    (``has_observed_events=0``, source availability, history support, and causal
+    count deviations). Users never observed on or before t have no row, keeping
+    not-yet-observed users distinct from zero-activity days.
 
-    This records absence of events in the five source logs; it does not assert
-    that the person had no real-world activity. No leading or trailing days
-    outside each user's observed event interval are invented.
-
-    The input is read twice in chunks: once to determine user date bounds, and
-    once to write date-complete daily rows. Peak memory is bounded by the CSV
-    chunk plus the users active/in-scope on one calendar day.
+    No future observation is used to decide past row membership: trailing
+    zero-activity days are emitted through the last calendar day of the full
+    panel just as each day would have been at the time. No row is invented
+    before a user's first observed date. The input is read twice in chunks with
+    bounded memory: first for global date coverage, then for daily emission.
     """
     source = Path(input_path)
     destination = Path(output_path)
@@ -128,20 +140,53 @@ def complete_daily_user_panel_file(
         )
 
     header = list(pd.read_csv(source, nrows=0).columns)
+    if len(header) != len(set(header)):
+        raise ValueError("Input feature table has duplicate column names.")
     required = {user_column, date_column}
     if not required.issubset(header):
-        raise ValueError(f"Input is missing required columns: {sorted(required - set(header))}")
-    if observed_column in header:
-        raise ValueError(f"Input already contains reserved column {observed_column!r}.")
+        raise ValueError(
+            f"Input is missing required columns: {sorted(required - set(header))}"
+        )
 
-    feature_columns = [c for c in header if c not in {user_column, date_column}]
+    metadata_set = set(DAILY_METADATA_COLUMNS)
+    feature_columns = [c for c in header if c not in metadata_set]
     if not feature_columns:
         raise ValueError("No feature columns found in input table.")
+    input_has_observed = observed_column in header
+    output_columns = list(header)
+    if not input_has_observed:
+        output_columns.append(observed_column)
 
-    # Pass 1: determine each user's first and last observed dates.
-    bounds: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = {}
+    required_history_counts = [
+        *(f"{name}_event_count" for name in SOURCE_ORDER),
+        "total_event_count",
+    ]
+    has_history_counts = all(
+        c in feature_columns for c in required_history_counts
+    )
+    deviation_columns = [
+        c for c in HISTORY_DEVIATION_COLUMNS if c in feature_columns
+    ]
+    if deviation_columns and not has_history_counts:
+        raise ValueError(
+            "Input has causal deviation features but lacks source event counts."
+        )
+    binary_metadata_present = [
+        c
+        for c in (
+            *(f"has_{name}_events" for name in SOURCE_ORDER),
+            *(f"{name}_source_available" for name in SOURCE_ORDER),
+            "has_prior_active_history",
+            "has_sufficient_personal_history",
+        )
+        if c in output_columns
+    ]
+
+    # Pass 1: validate global chronological order and find the visible horizon.
     previous_date: pd.Timestamp | None = None
     input_rows = 0
+    global_min: pd.Timestamp | None = None
+    global_max: pd.Timestamp | None = None
 
     for chunk in pd.read_csv(
         source,
@@ -160,51 +205,39 @@ def complete_daily_user_panel_file(
         if chunk[user_column].isna().any() or chunk[user_column].astype(str).str.strip().eq("").any():
             raise ValueError("Input contains missing or empty user IDs.")
 
-        chunk[user_column] = chunk[user_column].astype(str)
-        grouped_bounds = chunk.groupby(user_column, sort=False)[date_column].agg(["min", "max"])
-        for user, row in grouped_bounds.iterrows():
-            day_min = pd.Timestamp(row["min"])
-            day_max = pd.Timestamp(row["max"])
-            if user in bounds:
-                old_min, old_max = bounds[user]
-                bounds[user] = (min(old_min, day_min), max(old_max, day_max))
-            else:
-                bounds[user] = (day_min, day_max)
-
+        chunk_min = chunk[date_column].iloc[0]
+        chunk_max = chunk[date_column].iloc[-1]
+        if global_min is None or chunk_min < global_min:
+            global_min = chunk_min
+        if global_max is None or chunk_max > global_max:
+            global_max = chunk_max
         input_rows += len(chunk)
 
-    if not bounds:
+    if input_rows == 0 or global_min is None or global_max is None:
         raise ValueError("Input feature table is empty.")
 
-    expected_panel_rows = sum(
-        (last_day - first_day).days + 1
-        for first_day, last_day in bounds.values()
-    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    histories: dict[str, CausalUserHistory] = {}
+    seen_users: set[str] = set()
 
-    # Pass 2: write completed date groups in chronological order.
     active_rows = 0
     inserted_zero_rows = 0
     output_rows = 0
+    expected_output_rows = 0
     processed_dates = 0
-    previous_day: pd.Timestamp | None = None
 
-    in_scope_users_by_date: dict[pd.Timestamp, list[str]] = {}
-
-    def in_scope_users(day: pd.Timestamp) -> list[str]:
-        # Cache the daily roster; there are only 517 calendar dates here.
-        cached = in_scope_users_by_date.get(day)
-        if cached is not None:
-            return cached
-        users = [
-            user
-            for user, (first_day, last_day) in bounds.items()
-            if first_day <= day <= last_day
-        ]
-        users.sort()
-        in_scope_users_by_date[day] = users
-        return users
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    day_iterator = iter(
+        _iter_sorted_daily_frames(
+            source,
+            chunksize=chunksize,
+            user_column=user_column,
+            date_column=date_column,
+        )
+    )
+    try:
+        next_day, next_frame = next(day_iterator)
+    except StopIteration:
+        next_day, next_frame = None, None
 
     try:
         with gzip.open(
@@ -214,66 +247,300 @@ def complete_daily_user_panel_file(
             newline="",
             compresslevel=5,
         ) as output:
-            output_columns = [*header, observed_column]
             wrote_header = False
+            current_day = pd.Timestamp(global_min).normalize()
+            last_day = pd.Timestamp(global_max).normalize()
 
-            for day, active_frame in _iter_sorted_daily_frames(
-                source,
-                chunksize=chunksize,
-                user_column=user_column,
-                date_column=date_column,
-            ):
-                if previous_day is not None and day <= previous_day:
-                    raise ValueError(f"Date group order is invalid at {day.date()}.")
-                previous_day = day
-
-                active_frame[user_column] = active_frame[user_column].astype(str)
-                if active_frame[user_column].duplicated().any():
+            while current_day <= last_day:
+                if next_day is not None and next_day == current_day:
+                    active_frame = next_frame
+                    try:
+                        next_day, next_frame = next(day_iterator)
+                    except StopIteration:
+                        next_day, next_frame = None, None
+                elif next_day is not None and next_day < current_day:
                     raise ValueError(
-                        f"Duplicate active user-day rows found on {day.date()}."
+                        f"Input date group order is invalid at {next_day.date()}."
                     )
-
-                numeric = active_frame[feature_columns].apply(
-                    pd.to_numeric, errors="coerce"
-                )
-                values = numeric.to_numpy(dtype=np.float64)
-                if not np.isfinite(values).all():
-                    raise ValueError(
-                        f"Non-finite or non-numeric features found on {day.date()}."
-                    )
-                active_frame[feature_columns] = numeric
-                active_frame[observed_column] = np.int8(1)
-
-                scoped = in_scope_users(day)
-                active_users = set(active_frame[user_column])
-                unexpected = active_users.difference(scoped)
-                if unexpected:
-                    raise ValueError(
-                        f"Users outside their observed date bounds on {day.date()}: "
-                        f"{sorted(unexpected)[:5]}"
-                    )
-
-                missing_users = [user for user in scoped if user not in active_users]
-                if missing_users:
-                    zero_frame = pd.DataFrame(0, index=range(len(missing_users)), columns=feature_columns)
-                    zero_frame.insert(0, date_column, day)
-                    zero_frame.insert(0, user_column, missing_users)
-                    zero_frame[observed_column] = np.int8(0)
-
-                    weekday = day.dayofweek
-                    if "is_weekend" in zero_frame.columns:
-                        zero_frame["is_weekend"] = int(weekday in weekend_days)
-                    if "day_of_week" in zero_frame.columns:
-                        zero_frame["day_of_week"] = weekday
-                    if "day_of_week_sin" in zero_frame.columns:
-                        zero_frame["day_of_week_sin"] = np.sin(2 * np.pi * weekday / 7)
-                    if "day_of_week_cos" in zero_frame.columns:
-                        zero_frame["day_of_week_cos"] = np.cos(2 * np.pi * weekday / 7)
-
-                    day_panel = pd.concat([active_frame, zero_frame], ignore_index=True)
-                    inserted_zero_rows += len(zero_frame)
                 else:
-                    day_panel = active_frame
+                    active_frame = None
+
+                day_label = current_day.strftime("%Y-%m-%d")
+                active_binary_arrays: dict[str, np.ndarray] = {}
+                active_user_set: set[str] = set()
+                if active_frame is not None and not active_frame.empty:
+                    active_frame = active_frame.copy()
+                    active_frame[user_column] = (
+                        active_frame[user_column].astype(str)
+                    )
+                    if active_frame[user_column].duplicated().any():
+                        raise ValueError(
+                            f"Duplicate active user-day rows found on {current_day.date()}."
+                        )
+                    numeric = active_frame[feature_columns].apply(
+                        pd.to_numeric, errors="coerce"
+                    )
+                    values = numeric.to_numpy(dtype=np.float64)
+                    if not np.isfinite(values).all():
+                        raise ValueError(
+                            f"Non-finite or non-numeric features found on {current_day.date()}."
+                        )
+                    for count_column in (
+                        *(f"{name}_event_count" for name in SOURCE_ORDER),
+                        "total_event_count",
+                    ):
+                        if count_column in numeric.columns and (
+                            numeric[count_column] < 0
+                        ).any():
+                            raise ValueError(
+                                f"Negative {count_column} on {current_day.date()}."
+                            )
+                    active_frame[feature_columns] = numeric
+                    active_frame[date_column] = day_label
+                    if input_has_observed:
+                        observed_values = _parse_observed_flags(
+                            active_frame[observed_column]
+                        )
+                        if not observed_values.all():
+                            raise ValueError(
+                                f"Inactive row in active feature input on {current_day.date()}."
+                            )
+                    active_frame[observed_column] = np.ones(
+                        len(active_frame), dtype=np.int8
+                    )
+
+                    for column in binary_metadata_present:
+                        if column not in active_frame.columns:
+                            raise ValueError(
+                                f"Missing metadata column {column!r} on "
+                                f"{current_day.date()}."
+                            )
+                        parsed_flags = _parse_observed_flags(
+                            active_frame[column], column
+                        )
+                        active_binary_arrays[column] = parsed_flags
+                        active_frame[column] = parsed_flags.astype(np.int8)
+
+                    active_users = list(active_frame[user_column])
+                    active_prior = np.array(
+                        [
+                            histories[user].total_active_days
+                            if user in histories
+                            else 0
+                            for user in active_users
+                        ],
+                        dtype=np.int64,
+                    )
+                    if "prior_active_days" in active_frame.columns:
+                        metadata_prior = pd.to_numeric(
+                            active_frame["prior_active_days"], errors="coerce"
+                        )
+                        if (
+                            metadata_prior.isna().any()
+                            or (metadata_prior < 0).any()
+                            or not np.array_equal(
+                                metadata_prior.to_numpy(dtype=np.float64),
+                                active_prior.astype(np.float64),
+                            )
+                        ):
+                            raise ValueError(
+                                "Active row prior_active_days is inconsistent with "
+                                f"causal history order on {current_day.date()}."
+                            )
+                        active_frame["prior_active_days"] = metadata_prior.astype(
+                            np.int64
+                        )
+                    if "has_prior_active_history" in active_binary_arrays:
+                        if not np.array_equal(
+                            active_binary_arrays["has_prior_active_history"],
+                            active_prior > 0,
+                        ):
+                            raise ValueError(
+                                "Active row has_prior_active_history is "
+                                f"inconsistent on {current_day.date()}."
+                            )
+                    if "has_sufficient_personal_history" in active_binary_arrays:
+                        if not np.array_equal(
+                            active_binary_arrays[
+                                "has_sufficient_personal_history"
+                            ],
+                            active_prior >= MIN_PERSONAL_HISTORY_DAYS,
+                        ):
+                            raise ValueError(
+                                "Active row has_sufficient_personal_history is "
+                                f"inconsistent on {current_day.date()}."
+                            )
+                    for name in SOURCE_ORDER:
+                        activity_column = f"has_{name}_events"
+                        count_column = f"{name}_event_count"
+                        if (
+                            activity_column in active_binary_arrays
+                            and count_column in numeric.columns
+                        ):
+                            if not np.array_equal(
+                                active_binary_arrays[activity_column],
+                                numeric[count_column].to_numpy(dtype=np.float64)
+                                > 0,
+                            ):
+                                raise ValueError(
+                                    f"Active row {activity_column} does not match "
+                                    f"{count_column} on {current_day.date()}."
+                                )
+                    if (
+                        "total_event_count" in numeric.columns
+                        and "has_observed_events" in binary_metadata_present
+                    ):
+                        if not (numeric["total_event_count"] > 0).all():
+                            raise ValueError(
+                                f"Active row has zero total_event_count on "
+                                f"{current_day.date()}."
+                            )
+                    active_user_set = set(active_users)
+                else:
+                    active_frame = None
+
+                availability = source_availability_for_day(
+                    current_day, source_availability
+                )
+                if active_frame is not None:
+                    for name in SOURCE_ORDER:
+                        column = f"{name}_source_available"
+                        if column not in active_frame.columns:
+                            continue
+                        parsed_flags = active_binary_arrays.get(column)
+                        if parsed_flags is None:
+                            parsed_flags = _parse_observed_flags(
+                                active_frame[column], column
+                            )
+                            active_binary_arrays[column] = parsed_flags
+                            active_frame[column] = parsed_flags.astype(np.int8)
+                        if source_availability is None:
+                            unique_values = set(parsed_flags.tolist())
+                            if len(unique_values) != 1:
+                                raise ValueError(
+                                    f"Inconsistent {column} values on "
+                                    f"{current_day.date()}."
+                                )
+                            availability[name] = int(next(iter(unique_values)))
+                        elif not np.array_equal(
+                            parsed_flags,
+                            np.full(len(parsed_flags), bool(availability[name])),
+                        ):
+                            raise ValueError(
+                                f"Active row {column} disagrees with the raw "
+                                f"availability calendar on {current_day.date()}."
+                            )
+
+                missing_users = sorted(seen_users - active_user_set)
+                zero_frame: pd.DataFrame | None = None
+                if missing_users:
+                    weekday = current_day.day_of_week
+                    zero_data: dict[str, object] = {
+                        column: np.zeros(len(missing_users), dtype=np.float64)
+                        for column in feature_columns
+                    }
+                    for column in DAILY_METADATA_COLUMNS:
+                        if column in output_columns and column not in {
+                            user_column,
+                            date_column,
+                        }:
+                            zero_data[column] = np.zeros(
+                                len(missing_users), dtype=np.float64
+                            )
+                    zero_data[user_column] = missing_users
+                    zero_data[date_column] = day_label
+                    if "is_weekend" in feature_columns:
+                        zero_data["is_weekend"] = np.full(
+                            len(missing_users),
+                            int(weekday in weekend_days),
+                            dtype=np.float64,
+                        )
+                    if "day_of_week_sin" in feature_columns:
+                        zero_data["day_of_week_sin"] = np.full(
+                            len(missing_users),
+                            np.sin(2 * np.pi * weekday / 7.0),
+                            dtype=np.float64,
+                        )
+                    if "day_of_week_cos" in feature_columns:
+                        zero_data["day_of_week_cos"] = np.full(
+                            len(missing_users),
+                            np.cos(2 * np.pi * weekday / 7.0),
+                            dtype=np.float64,
+                        )
+
+                    zero_prior = np.array(
+                        [
+                            histories[user].total_active_days
+                            if user in histories
+                            else 0
+                            for user in missing_users
+                        ],
+                        dtype=np.int64,
+                    )
+                    if "prior_active_days" in zero_data:
+                        zero_data["prior_active_days"] = zero_prior
+                    if "has_prior_active_history" in zero_data:
+                        zero_data["has_prior_active_history"] = (
+                            zero_prior > 0
+                        ).astype(np.int8)
+                    if "has_sufficient_personal_history" in zero_data:
+                        zero_data["has_sufficient_personal_history"] = (
+                            zero_prior >= MIN_PERSONAL_HISTORY_DAYS
+                        ).astype(np.int8)
+                    if observed_column in zero_data:
+                        zero_data[observed_column] = np.zeros(
+                            len(missing_users), dtype=np.int8
+                        )
+                    for name in SOURCE_ORDER:
+                        activity_column = f"has_{name}_events"
+                        if activity_column in zero_data:
+                            zero_data[activity_column] = np.zeros(
+                                len(missing_users), dtype=np.int8
+                            )
+                        availability_column = f"{name}_source_available"
+                        if availability_column in zero_data:
+                            zero_data[availability_column] = np.full(
+                                len(missing_users),
+                                availability[name],
+                                dtype=np.int8,
+                            )
+
+                    if has_history_counts and deviation_columns:
+                        zero_log_counts = np.zeros(6, dtype=np.float64)
+                        computed_deviations = {}
+                        for user in missing_users:
+                            state = histories.get(user)
+                            computed_deviations[user] = (
+                                state.deviation(zero_log_counts)
+                                if state is not None
+                                else np.zeros(6, dtype=np.float64)
+                            )
+                        ordered_deviation_names = (
+                            *(f"{name}_event_count_deviation" for name in SOURCE_ORDER),
+                            "total_event_count_deviation",
+                        )
+                        for position, column in enumerate(ordered_deviation_names):
+                            if column in zero_data:
+                                zero_data[column] = np.array(
+                                    [
+                                        computed_deviations[user][position]
+                                        for user in missing_users
+                                    ],
+                                    dtype=np.float64,
+                                )
+
+                    zero_frame = pd.DataFrame(zero_data)
+                    zero_frame = zero_frame.reindex(columns=output_columns)
+
+                frames = []
+                if active_frame is not None:
+                    frames.append(active_frame.reindex(columns=output_columns))
+                if zero_frame is not None:
+                    frames.append(zero_frame)
+                if not frames:
+                    day_panel = pd.DataFrame(columns=output_columns)
+                else:
+                    day_panel = pd.concat(frames, ignore_index=True)
 
                 day_panel = day_panel.sort_values(user_column, kind="stable")
                 day_panel = day_panel[output_columns]
@@ -284,22 +551,57 @@ def complete_daily_user_panel_file(
                 )
                 wrote_header = True
 
-                active_rows += len(active_frame)
+                active_count = len(active_user_set)
+                active_rows += active_count
+                inserted_zero_rows += len(missing_users)
                 output_rows += len(day_panel)
                 processed_dates += 1
+                seen_users.update(active_user_set)
+                expected_output_rows += len(seen_users)
+                if output_rows > expected_output_rows:
+                    raise RuntimeError(
+                        "Output row count exceeded causal calendar panel size."
+                    )
 
-                if output_rows > expected_panel_rows:
-                    raise RuntimeError("Output row count exceeded expected calendar panel size.")
+                # History updates happen after all rows for the current day are
+                # emitted, so zero-activity rows only see strictly prior days.
+                if active_frame is not None:
+                    if has_history_counts:
+                        for row in active_frame[
+                            [user_column, *required_history_counts]
+                        ].itertuples(index=False, name=None):
+                            user = str(row[0])
+                            counts = np.asarray(row[1:], dtype=np.float64)
+                            log_counts = np.log1p(np.maximum(counts, 0.0))
+                            state = histories.setdefault(
+                                user, CausalUserHistory()
+                            )
+                            state.add_day(log_counts, token_id_sets=None)
+                    else:
+                        for user in active_user_set:
+                            histories.setdefault(
+                                user, CausalUserHistory()
+                            ).add_day(
+                                np.zeros(6, dtype=np.float64),
+                                token_id_sets=None,
+                            )
 
                 if processed_dates % 30 == 0:
                     print(
-                        f"Calendarized through {day.date()} | "
+                        f"Calendarized through {current_day.date()} | "
                         f"rows={output_rows:,} | inserted_zero_days={inserted_zero_rows:,}"
                     )
 
-        if output_rows != expected_panel_rows:
+                current_day = current_day + pd.Timedelta(days=1)
+
+            if next_day is not None:
+                raise ValueError(
+                    f"Unexpected input date group after horizon: {next_day.date()}"
+                )
+
+        if output_rows != expected_output_rows:
             raise RuntimeError(
-                f"Calendar panel row mismatch: expected={expected_panel_rows:,}, "
+                f"Calendar panel row mismatch: expected={expected_output_rows:,}, "
                 f"observed={output_rows:,}."
             )
         if active_rows != input_rows:
@@ -315,12 +617,12 @@ def complete_daily_user_panel_file(
         raise
 
     return {
-        "users": len(bounds),
+        "users": len(seen_users),
         "calendar_days_processed": processed_dates,
         "active_user_day_rows": active_rows,
         "inserted_zero_activity_days": inserted_zero_rows,
         "total_calendar_user_day_rows": output_rows,
-        "expected_calendar_user_day_rows": expected_panel_rows,
+        "expected_calendar_user_day_rows": expected_output_rows,
         "output_size_mb": round(destination.stat().st_size / (1024**2), 2),
         "output_path": str(destination),
     }
@@ -413,30 +715,39 @@ SEQUENCE_CHUNK_SIZE = 50_000
 SEQUENCE_USER_COLUMN = "user_id"
 SEQUENCE_DATE_COLUMN = "date"
 SEQUENCE_OBSERVED_COLUMN = "has_observed_events"
-SEQUENCE_METADATA_COLUMNS = {
-    SEQUENCE_USER_COLUMN,
-    SEQUENCE_DATE_COLUMN,
-    SEQUENCE_OBSERVED_COLUMN,
-}
+SEQUENCE_METADATA_COLUMNS = set(DAILY_METADATA_COLUMNS)
+SEQUENCE_OUTPUT_METADATA_COLUMNS = [
+    "sequence_index",
+    "user_id",
+    "window_start_date",
+    "window_end_date",
+    "end_day_has_observed_events",
+    "window_observed_days",
+    *[f"end_day_has_{name}_events" for name in SOURCE_ORDER],
+    *[f"end_day_{name}_source_available" for name in SOURCE_ORDER],
+    "end_day_prior_active_days",
+    "end_day_has_prior_active_history",
+    "end_day_has_sufficient_personal_history",
+]
 
 EXPECTED_SCALED_SPLIT_PROFILE = {
     "train": {
-        "rows": 599_722,
+        "rows": 616_268,
         "users": 2_000,
         "active_rows": 431_172,
         "start": "2010-01-02",
         "end": "2010-11-07",
     },
     "validation": {
-        "rows": 189_455,
-        "users": 1_869,
+        "rows": 206_000,
+        "users": 2_000,
         "active_rows": 132_239,
         "start": "2010-11-08",
         "end": "2011-02-18",
     },
     "test": {
-        "rows": 184_090,
-        "users": 1_812,
+        "rows": 208_000,
+        "users": 2_000,
         "active_rows": 130_238,
         "start": "2011-02-19",
         "end": "2011-06-02",
@@ -529,8 +840,11 @@ def _read_sequence_feature_schema() -> list[str]:
     ]
 
 
-def _parse_observed_flags(series: pd.Series) -> np.ndarray:
-    """Convert observed-day metadata to a validated boolean array."""
+def _parse_observed_flags(
+    series: pd.Series,
+    column_name: str = SEQUENCE_OBSERVED_COLUMN,
+) -> np.ndarray:
+    """Convert boolean-like metadata to a validated boolean array."""
 
     if pd.api.types.is_bool_dtype(series):
         return series.to_numpy(dtype=bool)
@@ -550,7 +864,7 @@ def _parse_observed_flags(series: pd.Series) -> np.ndarray:
 
     if parsed.isna().any():
         raise ValueError(
-            f"Invalid values in {SEQUENCE_OBSERVED_COLUMN}."
+            f"Invalid values in {column_name}."
         )
 
     return parsed.to_numpy(dtype=bool)
@@ -560,8 +874,8 @@ def _validate_sequence_day(
     day: pd.Timestamp,
     frame: pd.DataFrame,
     feature_columns: list[str],
-) -> tuple[list[str], np.ndarray, np.ndarray]:
-    """Validate one complete date group and return IDs, features, activity flags."""
+) -> tuple[list[str], np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    """Validate one date group and return IDs, features, activity and metadata."""
 
     if frame.empty:
         raise ValueError(f"Empty daily group encountered for {day.date()}.")
@@ -599,8 +913,60 @@ def _validate_sequence_day(
         )
 
     observed = _parse_observed_flags(frame[SEQUENCE_OBSERVED_COLUMN])
+    metadata: dict[str, np.ndarray] = {
+        SEQUENCE_OBSERVED_COLUMN: observed,
+    }
+    binary_metadata_columns = [
+        *(f"has_{name}_events" for name in SOURCE_ORDER),
+        *(f"{name}_source_available" for name in SOURCE_ORDER),
+        "has_prior_active_history",
+        "has_sufficient_personal_history",
+    ]
+    for column in binary_metadata_columns:
+        if column not in frame.columns:
+            raise ValueError(
+                f"Missing Layer 1 metadata column {column!r} on {day.date()}."
+            )
+        metadata[column] = _parse_observed_flags(frame[column], column)
+    prior = pd.to_numeric(
+        frame["prior_active_days"],
+        errors="coerce",
+    )
+    if prior.isna().any() or (prior < 0).any():
+        raise ValueError(
+            f"Invalid prior_active_days on {day.date()}."
+        )
+    prior_values = prior.to_numpy(dtype=np.int64)
+    metadata["prior_active_days"] = prior_values
 
-    return user_ids.astype(str).tolist(), values, observed
+    source_activity = np.column_stack(
+        [metadata[f"has_{name}_events"] for name in SOURCE_ORDER]
+    )
+    if not np.array_equal(observed, source_activity.any(axis=1)):
+        raise ValueError(
+            f"has_observed_events disagrees with source activity flags on {day.date()}."
+        )
+    if not np.array_equal(
+        metadata["has_prior_active_history"], prior_values > 0
+    ):
+        raise ValueError(
+            f"has_prior_active_history disagrees with prior_active_days on {day.date()}."
+        )
+    if not np.array_equal(
+        metadata["has_sufficient_personal_history"],
+        prior_values >= MIN_PERSONAL_HISTORY_DAYS,
+    ):
+        raise ValueError(
+            "has_sufficient_personal_history disagrees with prior_active_days "
+            f"on {day.date()}."
+        )
+
+    return (
+        user_ids.astype(str).tolist(),
+        values,
+        observed,
+        metadata,
+    )
 
 
 def _count_split_windows(
@@ -630,7 +996,7 @@ def _count_split_windows(
         user_column=SEQUENCE_USER_COLUMN,
         date_column=SEQUENCE_DATE_COLUMN,
     ):
-        ids, _, observed = _validate_sequence_day(
+        ids, _, observed, _ = _validate_sequence_day(
             day,
             day_frame,
             feature_columns,
@@ -737,6 +1103,7 @@ def _write_split_sequence_arrays(
     )
 
     buffers: dict[str, deque[int]] = {}
+    observed_buffers: dict[str, deque[bool]] = {}
     last_dates: dict[str, pd.Timestamp] = {}
 
     row_cursor = 0
@@ -745,13 +1112,7 @@ def _write_split_sequence_arrays(
     first_window_end: pd.Timestamp | None = None
     last_window_end: pd.Timestamp | None = None
 
-    metadata_columns = [
-        "sequence_index",
-        "user_id",
-        "window_start_date",
-        "window_end_date",
-        "end_day_has_observed_events",
-    ]
+    metadata_columns = SEQUENCE_OUTPUT_METADATA_COLUMNS
 
     try:
         with gzip.open(
@@ -769,7 +1130,7 @@ def _write_split_sequence_arrays(
                 user_column=SEQUENCE_USER_COLUMN,
                 date_column=SEQUENCE_DATE_COLUMN,
             ):
-                ids, values, observed = _validate_sequence_day(
+                ids, values, observed, metadata_arrays = _validate_sequence_day(
                     day,
                     day_frame,
                     feature_columns,
@@ -789,9 +1150,11 @@ def _write_split_sequence_arrays(
                 for local_index, user_id in enumerate(ids):
                     if last_dates.get(user_id) != previous_day:
                         buffers[user_id] = deque(maxlen=sequence_length)
+                        observed_buffers[user_id] = deque(maxlen=sequence_length)
 
                     user_buffer = buffers[user_id]
                     user_buffer.append(row_cursor + local_index)
+                    observed_buffers[user_id].append(bool(observed[local_index]))
                     last_dates[user_id] = day
 
                     if len(user_buffer) == sequence_length:
@@ -804,16 +1167,33 @@ def _write_split_sequence_arrays(
                         window_start = day - pd.Timedelta(
                             days=sequence_length - 1
                         )
-
-                        metadata_rows.append(
-                            {
-                                "sequence_index": window_cursor,
-                                "user_id": user_id,
-                                "window_start_date": window_start.strftime("%Y-%m-%d"),
-                                "window_end_date": day.strftime("%Y-%m-%d"),
-                                "end_day_has_observed_events": bool(observed[local_index]),
-                            }
+                        metadata_row: dict[str, object] = {
+                            "sequence_index": window_cursor,
+                            "user_id": user_id,
+                            "window_start_date": window_start.strftime("%Y-%m-%d"),
+                            "window_end_date": day.strftime("%Y-%m-%d"),
+                            "end_day_has_observed_events": bool(observed[local_index]),
+                            "window_observed_days": int(
+                                sum(observed_buffers[user_id])
+                            ),
+                        }
+                        for name in SOURCE_ORDER:
+                            metadata_row[f"end_day_has_{name}_events"] = bool(
+                                metadata_arrays[f"has_{name}_events"][local_index]
+                            )
+                            metadata_row[f"end_day_{name}_source_available"] = bool(
+                                metadata_arrays[f"{name}_source_available"][local_index]
+                            )
+                        metadata_row["end_day_prior_active_days"] = int(
+                            metadata_arrays["prior_active_days"][local_index]
                         )
+                        metadata_row["end_day_has_prior_active_history"] = bool(
+                            metadata_arrays["has_prior_active_history"][local_index]
+                        )
+                        metadata_row["end_day_has_sufficient_personal_history"] = bool(
+                            metadata_arrays["has_sufficient_personal_history"][local_index]
+                        )
+                        metadata_rows.append(metadata_row)
 
                         users_with_windows.add(user_id)
                         if first_window_end is None:
@@ -892,6 +1272,7 @@ def build_split_sequences(
     *,
     sequence_length: int = SEQUENCE_LENGTH,
     chunksize: int = SEQUENCE_CHUNK_SIZE,
+    overwrite: bool = False,
 ) -> dict[str, object]:
     """Build rolling, consecutive-day windows separately for each split.
 
@@ -928,16 +1309,19 @@ def build_split_sequences(
     all_final_paths.append(report_path)
     all_partial_paths.append(report_partial)
 
-    existing = [
-        path
-        for path in [*all_final_paths, *all_partial_paths]
-        if path.exists()
-    ]
-    if existing:
-        formatted = "\n".join(f" - {path}" for path in existing)
+    existing_partials = [path for path in all_partial_paths if path.exists()]
+    if existing_partials:
+        formatted = "\n".join(f" - {path}" for path in existing_partials)
+        raise FileExistsError(
+            "Staging sequence outputs already exist; inspect them first:\n"
+            f"{formatted}"
+        )
+    existing_finals = [path for path in all_final_paths if path.exists()]
+    if existing_finals and not overwrite:
+        formatted = "\n".join(f" - {path}" for path in existing_finals)
         raise FileExistsError(
             "Sequence outputs already exist; refusing to overwrite:\n"
-            f"{formatted}\nInspect or manually remove them before rerunning."
+            f"{formatted}\nPass overwrite=True only after validation."
         )
 
     SEQUENCE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -993,8 +1377,25 @@ def build_split_sequences(
             "window_overlap": True,
             "windows_cross_split_boundaries": False,
             "windows_bridge_missing_calendar_days": False,
+            "calendar_completion_policy": (
+                "Causal emission: starting at each user's first observed date, "
+                "every calendar day through the global horizon has a row; "
+                "not-yet-observed user-days have no row; previously observed "
+                "users without events receive explicit zero-activity rows with "
+                "source availability and history support metadata."
+            ),
+            "metadata_semantics": {
+                "end_day_has_observed_events": "Whether the window end day has at least one logged event from any source.",
+                "window_observed_days": "Count of active calendar days within the seven-day window.",
+                "end_day_has_source_events": "Per-source active indicator on the window end day.",
+                "end_day_source_available": "Per-source log availability on the window end day derived from the label-free raw quality calendar.",
+                "end_day_prior_active_days": "Cumulative active days strictly before the window end day for that user.",
+                "end_day_has_prior_active_history": "Whether any strictly prior active observation exists.",
+                "end_day_has_sufficient_personal_history": "Whether prior active days meet the five-day personal-history minimum.",
+            },
             "feature_count": len(feature_columns),
             "feature_columns": feature_columns,
+            "metadata_columns": SEQUENCE_OUTPUT_METADATA_COLUMNS,
             "input_files": {
                 split_name: str(path)
                 for split_name, path in SEQUENCE_INPUT_FILES.items()
@@ -1010,6 +1411,7 @@ def build_split_sequences(
             },
             "split_statistics": split_reports,
             "labels_used": False,
+            "answers_directory_accessed": False,
             "test_set_status": (
                 "Sequence windows were constructed from the scaled Test split only; "
                 "no labels or Test statistics were used to fit preprocessing or select features."
@@ -1123,12 +1525,23 @@ def main() -> None:
         default=SEQUENCE_LENGTH,
         help="Number of consecutive calendar days in each sequence.",
     )
+    parser.add_argument(
+        "--raw-quality-report",
+        default="data/interim/phase1_raw_quality_report.json",
+        help="Canonical raw audit used for per-source availability metadata.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace canonical outputs only after validation passes.",
+    )
     args = parser.parse_args()
 
     if args.build_sequences:
         build_split_sequences(
             sequence_length=args.sequence_length,
             chunksize=args.chunksize,
+            overwrite=args.overwrite,
         )
         return
 
@@ -1136,6 +1549,10 @@ def main() -> None:
         args.input,
         args.output,
         chunksize=args.chunksize,
+        source_availability=load_source_availability_from_report(
+            args.raw_quality_report
+        ),
+        overwrite=args.overwrite,
     )
 
     print("\n" + "=" * 70)

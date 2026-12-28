@@ -10,6 +10,12 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from insider_threat_detection.data.feature_engineering import (
+    DAILY_METADATA_COLUMNS,
+    MIN_PERSONAL_HISTORY_DAYS,
+    SOURCE_ORDER,
+)
+
 
 # ============================================================
 # Configuration
@@ -37,32 +43,34 @@ DATE_COLUMN = "date"
 OBSERVED_COLUMN = "has_observed_events"
 TOTAL_EVENTS_COLUMN = "total_event_count"
 
-METADATA_COLUMNS = [
-    USER_COLUMN,
-    DATE_COLUMN,
-    OBSERVED_COLUMN,
+METADATA_COLUMNS = list(DAILY_METADATA_COLUMNS)
+PRIOR_ACTIVE_DAYS_COLUMN = "prior_active_days"
+BINARY_METADATA_COLUMNS = [
+    column
+    for column in METADATA_COLUMNS
+    if column not in {USER_COLUMN, DATE_COLUMN, PRIOR_ACTIVE_DAYS_COLUMN}
 ]
 
 CHUNK_SIZE = 50_000
 
 EXPECTED_SPLIT_PROFILE = {
     "train": {
-        "rows": 599_722,
+        "rows": 616_268,
         "users": 2_000,
         "active_rows": 431_172,
         "start": "2010-01-02",
         "end": "2010-11-07",
     },
     "validation": {
-        "rows": 189_455,
-        "users": 1_869,
+        "rows": 206_000,
+        "users": 2_000,
         "active_rows": 132_239,
         "start": "2010-11-08",
         "end": "2011-02-18",
     },
     "test": {
-        "rows": 184_090,
-        "users": 1_812,
+        "rows": 208_000,
+        "users": 2_000,
         "active_rows": 130_238,
         "start": "2011-02-19",
         "end": "2011-06-02",
@@ -323,17 +331,24 @@ def _parse_boolean_series(
 def _validate_chunk(
     chunk: pd.DataFrame,
     feature_columns: list[str],
-) -> tuple[np.ndarray, pd.Series, pd.Series]:
+) -> tuple[np.ndarray, pd.Series, pd.Series, pd.DataFrame]:
     """
     Validate one input batch and return:
 
     - numeric feature matrix
     - observed-activity metadata
     - parsed calendar dates
+    - canonical metadata frame (all Layer 1 metadata preserved unscaled)
     """
 
     if chunk.empty:
         raise ValueError("An empty input chunk was encountered.")
+
+    missing_metadata = set(METADATA_COLUMNS) - set(chunk.columns)
+    if missing_metadata:
+        raise ValueError(
+            f"Missing metadata columns: {sorted(missing_metadata)}"
+        )
 
     user_ids = chunk[USER_COLUMN].astype("string")
 
@@ -400,15 +415,69 @@ def _validate_chunk(
             "with total_event_count."
         )
 
-    return values, active_flags, dates
+    metadata = pd.DataFrame(
+        {
+            USER_COLUMN: user_ids.astype(str).to_numpy(),
+            DATE_COLUMN: dates.dt.strftime("%Y-%m-%d").to_numpy(),
+        }
+    )
+    for column in BINARY_METADATA_COLUMNS:
+        metadata[column] = _parse_boolean_series(
+            chunk[column]
+        ).to_numpy(dtype=bool)
+
+    prior = pd.to_numeric(
+        chunk[PRIOR_ACTIVE_DAYS_COLUMN],
+        errors="coerce",
+    )
+    if (
+        prior.isna().any()
+        or (prior < 0).any()
+        or not np.equal(prior.to_numpy(), np.floor(prior.to_numpy())).all()
+    ):
+        raise ValueError("Invalid prior_active_days values detected.")
+    prior_values = prior.to_numpy(dtype=np.int64)
+    metadata[PRIOR_ACTIVE_DAYS_COLUMN] = prior_values
+
+    if not np.array_equal(
+        metadata["has_prior_active_history"].to_numpy(dtype=bool),
+        prior_values > 0,
+    ):
+        raise ValueError(
+            "has_prior_active_history is inconsistent with prior_active_days."
+        )
+    if not np.array_equal(
+        metadata["has_sufficient_personal_history"].to_numpy(dtype=bool),
+        prior_values >= MIN_PERSONAL_HISTORY_DAYS,
+    ):
+        raise ValueError(
+            "has_sufficient_personal_history is inconsistent with "
+            "prior_active_days."
+        )
+    for source in SOURCE_ORDER:
+        activity_column = f"has_{source}_events"
+        count_column = f"{source}_event_count"
+        expected_source_activity = (
+            numeric_frame[count_column].to_numpy(dtype=np.float64) > 0
+        )
+        if not np.array_equal(
+            metadata[activity_column].to_numpy(dtype=bool),
+            expected_source_activity,
+        ):
+            raise ValueError(
+                f"{activity_column} is inconsistent with {count_column}."
+            )
+
+    metadata = metadata.loc[:, METADATA_COLUMNS]
+    return values, active_flags, dates, metadata
 
 
 # ============================================================
 # Output Protection
 # ============================================================
 
-def _prepare_output_paths() -> dict[str, Path]:
-    """Prepare temporary paths and prevent accidental overwriting."""
+def _prepare_output_paths(*, overwrite: bool = False) -> dict[str, Path]:
+    """Prepare temporary paths and prevent unauthorized overwriting."""
 
     OUTPUT_DIR.mkdir(
         parents=True,
@@ -440,23 +509,31 @@ def _prepare_output_paths() -> dict[str, Path]:
         temporary_report,
     ]
 
-    existing_paths = [
-        path
-        for path in final_paths + all_temporary_paths
-        if path.exists()
+    existing_temporaries = [
+        path for path in all_temporary_paths if path.exists()
     ]
-
-    if existing_paths:
+    if existing_temporaries:
         existing_list = "\n".join(
-            f" - {path}" for path in existing_paths
+            f" - {path}" for path in existing_temporaries
+        )
+        raise FileExistsError(
+            "Preprocessing staging outputs already exist; inspect them first:\n"
+            f"{existing_list}"
         )
 
+    existing_finals = [
+        path for path in final_paths if path.exists()
+    ]
+    if existing_finals and not overwrite:
+        existing_list = "\n".join(
+            f" - {path}" for path in existing_finals
+        )
         raise FileExistsError(
             "Preprocessing outputs already exist. "
             "No files were overwritten.\n"
             f"{existing_list}\n"
-            "Inspect or manually remove existing outputs "
-            "before running preprocessing again."
+            "Pass overwrite=True only after validation has confirmed "
+            "replacement is intended."
         )
 
     temporary_paths["scaler"] = temporary_scaler
@@ -495,7 +572,7 @@ def _fit_scaler_on_train(
         reader,
         start=1,
     ):
-        values, _, _ = _validate_chunk(
+        values, _, _, _ = _validate_chunk(
             chunk,
             feature_columns,
         )
@@ -578,7 +655,7 @@ def _transform_split(
             reader,
             start=1,
         ):
-            values, active_flags, dates = _validate_chunk(
+            values, active_flags, dates, metadata = _validate_chunk(
                 chunk,
                 feature_columns,
             )
@@ -593,22 +670,6 @@ def _transform_split(
                 raise ValueError(
                     f"Invalid scaled values in {split_name}."
                 )
-
-            # Preserve metadata without scaling it.
-            metadata = chunk[
-                METADATA_COLUMNS
-            ].reset_index(drop=True).copy()
-
-            metadata[DATE_COLUMN] = (
-                dates.dt.strftime("%Y-%m-%d")
-                .reset_index(drop=True)
-            )
-
-            metadata[OBSERVED_COLUMN] = (
-                active_flags
-                .reset_index(drop=True)
-                .to_numpy(dtype=bool)
-            )
 
             scaled_frame = pd.DataFrame(
                 transformed,
@@ -701,7 +762,7 @@ def _transform_split(
 # Main Pipeline
 # ============================================================
 
-def run_preprocessing() -> dict:
+def run_preprocessing(*, overwrite: bool = False) -> dict:
     """
     Run the complete preprocessing pipeline.
 
@@ -745,7 +806,7 @@ def run_preprocessing() -> dict:
     # 2. Protect existing outputs
     # --------------------------------------------------------
 
-    temporary_paths = _prepare_output_paths()
+    temporary_paths = _prepare_output_paths(overwrite=overwrite)
 
     temporary_outputs = {
         split_name: temporary_paths[split_name]
@@ -877,6 +938,8 @@ def run_preprocessing() -> dict:
 
             "labels_used": False,
 
+            "answers_directory_accessed": False,
+
             "validation_passed": True,
 
             "test_set_status": (
@@ -992,7 +1055,18 @@ def run_preprocessing() -> dict:
 # ============================================================
 
 def main() -> None:
-    run_preprocessing()
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Fit Train-only scaler and transform Layer 1 splits."
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace canonical outputs only after validation passes.",
+    )
+    args = parser.parse_args()
+    run_preprocessing(overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,607 @@
+# Central experiment contract for the Insider Threat Detection thesis project.
+#
+# Scope of this file:
+# - Locks the dataset choice, analysis unit, temporal splits, normalization,
+#   validation policy, threshold policy, and reproducibility metadata.
+# - Records the current state of existing artifacts without modifying them.
+# - Does not implement Layer 1 feature engineering or any model change.
+#
+# Paths are relative to the repository root. Machine-specific locations must be
+# supplied through the named environment variables rather than edited here.
+
+contract_version: "1.1.0"
+created_on: "2026-12-28"
+status: "ACTIVE"
+project: "InsiderThreatDetection"
+thesis_scope: "Insider Threat Detection Using Deep Learning"
+
+# ---------------------------------------------------------------------------
+# 1. Dataset
+# ---------------------------------------------------------------------------
+dataset:
+  selected_version: "CERT r5.2"
+  selection_status: "locked_primary_benchmark"
+  selection_reason: "Only CERT version with raw behavioral logs present locally; all five behavioral sources and a consistent master answer file are available."
+  raw_dir:
+    environment_variable: "CERT_RAW_DIR"
+    default: "data/raw/r5.2"
+  answers:
+    environment_variable: "CERT_ANSWERS_DIR"
+    default: "data/raw/answers"
+    master_file: "insiders.csv"
+    separation: "evaluation_only"
+    allowed_initial_use: "aggregate benchmark metadata only"
+    forbidden_uses:
+      - "feature engineering"
+      - "normalization"
+      - "representation learning"
+      - "training or early stopping"
+      - "cluster initialization or selection"
+      - "contrastive pair construction except unlabeled self-supervision from behavior only"
+      - "personal profile construction"
+      - "score fusion calibration or threshold selection"
+      - "architecture or hyperparameter selection"
+    inspection_rule: "Never join incident identity or incident periods to model inputs, features, clusters, scores, or thresholds."
+  sources:
+    - "logon"
+    - "device"
+    - "file"
+    - "email"
+    - "http"
+  source_files:
+    logon: "logon.csv"
+    device: "device.csv"
+    file: "file.csv"
+    email: "email.csv"
+    http: "http.csv"
+  optional_metadata:
+    ldap_directory: "LDAP"
+    psychometric_file: "psychometric.csv"
+    decoy_file: "decoy_file.csv"
+    policy: "Optional metadata must not be used unless causal, label-free, and explicitly justified; raw content fields are excluded."
+  schema_assumptions:
+    timestamp_format: "%m/%d/%Y %H:%M:%S"
+    timezone: "as recorded in CERT logs; no timezone conversion"
+    required_columns:
+      logon: ["id", "date", "user", "pc", "activity"]
+      device: ["id", "date", "user", "pc", "file_tree", "activity"]
+      file: ["id", "date", "user", "pc", "filename", "activity", "to_removable_media", "from_removable_media"]
+      email: ["id", "date", "user", "pc", "to", "cc", "bcc", "from", "activity", "size", "attachments"]
+      http: ["id", "date", "user", "pc", "url"]
+    excluded_from_model_input:
+      - "email body/content text"
+      - "http page content text"
+      - "file content text"
+      - "raw recipient/participant identity lists"
+      - "raw URLs and filenames as free text"
+      - "answer-file identities and incident windows"
+    entity_handling: "Use behavioral summaries, extension/source categories, counts, and temporal summaries; do not use user identity as a model feature."
+  benchmark_metadata:
+    # Aggregate counts only. No malicious user identities are stored here.
+    r4.2:
+      raw_behavioral_data_available: false
+      answer_files_available: true
+      distinct_malicious_users: 70
+      incident_records: 70
+      unique_user_incident_pairs: 70
+      scenario_types: [1, 2, 3]
+      incident_start_coverage: ["2010-06-10 07:54:10", "2011-04-28 09:50:07"]
+      incident_end_coverage: ["2010-06-11 17:42:48", "2011-04-29 20:04:27"]
+      detail_files_match_master_rows: true
+      evaluable_as_full_benchmark_locally: false
+    r5.2:
+      raw_behavioral_data_available: true
+      answer_files_available: true
+      distinct_malicious_users: 99
+      incident_records: 99
+      unique_user_incident_pairs: 99
+      scenario_types: [1, 2, 3, 4]
+      scenario_counts: {"1": 29, "2": 30, "3": 10, "4": 30}
+      incident_start_coverage: ["2010-04-16 12:32:57", "2011-05-12 07:49:54"]
+      incident_end_coverage: ["2010-06-18 20:22:06", "2011-05-19 08:48:32"]
+      detail_files_match_master_rows: true
+      all_five_sources_present: true
+      users_in_raw_behavioral_data: 2000
+      total_events: 79856699
+      evaluable_as_full_benchmark_locally: true
+    r6.2:
+      raw_behavioral_data_available: false
+      answer_files_available: true
+      distinct_malicious_users: 5
+      incident_records: 5
+      unique_user_incident_pairs: 5
+      scenario_types: [1, 2, 3, 4, 5]
+      scenario_counts: {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1}
+      incident_start_coverage: ["2010-08-12 08:09:00", "2011-02-07 12:28:06"]
+      incident_end_coverage: ["2010-08-12 16:11:39", "2011-04-25 17:55:00"]
+      metadata_caveat: "One of five master-file start timestamps is malformed as stored ('/21/2011 11:43:39'); incident coverage endpoints are unaffected by the inferred month/day value."
+      detail_files_match_master_rows: true
+      evaluable_as_full_benchmark_locally: false
+
+# ---------------------------------------------------------------------------
+# 2. Analysis unit
+# ---------------------------------------------------------------------------
+analysis_unit:
+  name: "user_day"
+  primary_analysis_unit: "One user-day, represented by a trailing seven-day historical input window ending on that day."
+  output_granularity: "Exactly one score and alert per user and evaluation date."
+  context_length_days: 7
+  stride_days: 1
+  window_definition: "Inclusive trailing calendar-day interval [t-6, t]; the evaluation date is t."
+  window_overlap: true
+  detection_timing: "End-of-day batch scoring using a seven-day trailing context; this is not event-by-event real-time detection and must not be reported as event-level detection."
+  output_identity_columns: ["user_id", "window_start_date", "window_end_date"]
+  ground_truth_mapping:
+    source: "data/raw/answers/insiders.csv (post-hoc evaluation only)"
+    rule: "A user-day evaluation at date t is positive if a same-user incident interval overlaps at least one date in the input window [t-6, t]."
+    label_join_timing: "Only after model, score references, threshold, and alert rule are frozen."
+    interpretation_caveat: "An incident can label multiple overlapping user-days, including up to six days after the incident end. This is a user-day/window-overlap task, not day-exact onset detection or incident-level detection."
+  inactive_days:
+    retained_for_sequence_model: true
+    calendar_completion: "Causal panel completion: starting on each user's first observed date, every subsequent calendar day through the global horizon has a row. Previously observed users without events receive explicit has_observed_events=0 zero-activity rows; not-yet-observed users have no row, and no row is invented before first observation."
+    model_representation: "Zero raw behavioral values are transformed with the Train-fitted scaler; metadata preserves observed activity, per-source activity/availability, personal-history support, and causal history deviations."
+    personal_profile_current_behavior: "Current Personal Profile scores observed active days only. Layer 1 must keep activity presence explicit and diagnose any mismatch between channels."
+  warm_up:
+    required_in_split_days_before_first_output: 7
+    first_six_days_of_each_split: "Warm-up only; no output window."
+    windows_borrow_days_from_prior_split: false
+
+# ---------------------------------------------------------------------------
+# 3. Temporal splits
+# ---------------------------------------------------------------------------
+temporal_splits:
+  split_version: "cert_r52_chronological_60_20_20_v1"
+  strategy: "chronological_by_unique_calendar_date"
+  ratios: {"train": 0.60, "validation": 0.20, "test": 0.20}
+  preserve_existing_definitions: true
+  labels_used_for_splitting: false
+  windows_cross_split_boundaries: false
+  windows_bridge_missing_calendar_days: false
+  train:
+    start_date: "2010-01-02"
+    end_date: "2010-11-07"
+    calendar_days: 310
+    user_day_rows: 616268
+    active_rows: 431172
+    zero_activity_rows: 185096
+    users: 2000
+    users_with_windows: 2000
+    windows: 604268
+    first_window_end_date: "2010-01-08"
+    last_window_end_date: "2010-11-07"
+  validation:
+    start_date: "2010-11-08"
+    end_date: "2011-02-18"
+    calendar_days: 103
+    user_day_rows: 206000
+    active_rows: 132239
+    zero_activity_rows: 73761
+    users: 2000
+    users_with_windows: 2000
+    windows: 194000
+    first_window_end_date: "2010-11-14"
+    last_window_end_date: "2011-02-18"
+  test:
+    start_date: "2011-02-19"
+    end_date: "2011-06-02"
+    calendar_days: 104
+    user_day_rows: 208000
+    active_rows: 130238
+    zero_activity_rows: 77762
+    users: 2000
+    users_with_windows: 2000
+    windows: 196000
+    first_window_end_date: "2011-02-25"
+    last_window_end_date: "2011-06-02"
+    sealed: true
+    access_policy: "No Test windows, scores, labels, or results may influence Layer 1, component selection, fusion design, or threshold choice. One final frozen evaluation only."
+  validation_subperiods:
+    status: "Required for future runs; existing saved artifacts used the full Validation split and are grandfathered as legacy evidence."
+    rationale: "Separate label-free component selection, score-reference calibration, and final threshold determination chronologically to avoid reusing the same Validation observations for every decision."
+    embargo_between_blocks_days: 6
+    selection:
+      window_end_start: "2010-11-14"
+      window_end_end: "2010-12-17"
+      role: "Model/component and label-free configuration selection."
+    calibration:
+      window_end_start: "2010-12-24"
+      window_end_end: "2011-01-21"
+      role: "Frozen score-reference distributions and channel calibration only."
+    threshold:
+      window_end_start: "2011-01-28"
+      window_end_end: "2011-02-18"
+      role: "Single final operating-threshold determination only."
+
+# ---------------------------------------------------------------------------
+# 4. Normalization and causal feature rules
+# ---------------------------------------------------------------------------
+normalization:
+  global_scaling:
+    method: "StandardScaler"
+    fit_scope: "Train only"
+    transform_scope: "Apply Train-fitted scaler unchanged to Train, Validation, and Test."
+    constant_feature_removal_fit_on: "Train only"
+    fit_updates_on_validation_or_test: false
+  user_specific_statistics:
+    profile_source: "Train only"
+    causality_rule: "Any new user-history statistic must use only observations strictly prior to the evaluation date; future observations may never normalize the past."
+    validation_profile_updates: false
+    test_profile_updates: false
+    online_adaptation: false
+  personal_profile_reference:
+    population_reference_source: "Train only"
+    minimum_population_magnitude_support: 5
+    population_prior_strength: 8.0
+    magnitude_quantile_shrinkage_strength: 20.0
+    zero_positive_occurrence_fallback: "Train population occurrence rate bounded to [0.01, 0.99]"
+    sparse_history_policy: "Shrink toward the Train population reference and expose support/reliability; never treat fallback as equivalent to personal evidence."
+    reliability_policy: "Future fusion must be able to down-weight or mark low-confidence profile evidence rather than assigning it a fixed weight."
+  cold_start:
+    unseen_user_policy: "Use the Train population reference and mark the score low-confidence; no per-user adaptation on Validation or Test."
+    current_split_note: "All Validation and Test users also appear in Train; cold-start performance is not validated by the current split."
+  zero_activity_days:
+    retained_in_panel: true
+    scaler_behavior: "Apply the same Train-fitted scaler to zero raw behavioral values; do not drop these rows from sequence inputs."
+    required_metadata: "Retain all Layer 1 metadata alongside every user-day: active/zero flag, per-source activity and source availability, cumulative prior active days, personal-history support flags, and recall that metadata columns are not scaled."
+    profile_behavior: "Current profile channel is active-day-only; future runs must not silently treat inactive and active days as equivalent."
+  unseen_categories_and_vocabulary:
+    fit_scope: "Per-user causal history only; no cross-user or Train-fitted string vocabulary."
+    unknown_token: "Not applicable; entity novelty uses deterministic 8-byte BLAKE2b token hashes retained per user."
+    raw_text_policy: "No email, HTTP, or file content text, raw URL, filename, address, or participant identity as a model feature; only aggregates, categories, and hashed novelty counts are used."
+    minimum_frequency_policy: "No global minimum-frequency vocabulary rule; personal-history novelty is based only on strictly prior observations for that user."
+  calendar_completion:
+    current_artifact_behavior: "Canonical panels now use causal day-by-day emission: users appear from their first observed date onward through the global horizon; previously observed users receive zero-activity rows on eventless days, and not-yet-observed users have no row."
+    causal_rule: "No future activity or termination may decide whether a past user-day exists; calendar scope is causal within visible history only."
+    allowed_bridge: "Eventless calendar days after a user's first observation are completed with explicit zero-activity rows and causal metadata."
+    notes: "This removes future-dependent per-user last-observed bounds without using attack labels and without changing the locked split dates."
+
+# ---------------------------------------------------------------------------
+# 4b. Validated Layer 1 representation contract
+# ---------------------------------------------------------------------------
+layer1_representation:
+  status: "validated_and_promoted"
+  dataset: "CERT r5.2"
+  granularity: "active and causal zero-activity user-day rows over 517 calendar days"
+  source_events_total: 79856699
+  source_event_counts:
+    logon: 1810070
+    device: 836984
+    file: 887621
+    email: 17361575
+    http: 58960449
+  calendar_days: 517
+  unique_users: 2000
+  active_user_days: 693649
+  zero_activity_user_days: 336619
+  daily_panel_rows: 1030268
+  candidate_feature_count: 116
+  final_retained_feature_count: 115
+  removed_constant_features:
+    - "file_other_count"
+  feature_order_hash_algorithm: "sha256 of newline-joined retained feature column names"
+  feature_order_hash: "6c7f650ed3bea1dbedb2607a244849900c6717d5e6374e77969389c31fe2f95b"
+  candidate_feature_order_hash: "8b2e7ff97d06138cb97ffbc6d562b9e607a429f479757f0d6acafc3770a1828d"
+  ordered_feature_list_reference: "data/interim/phase2_preprocessing_report.json -> retained_features"
+  ordered_feature_list_reference_sequence_report: "data/processed/sequences/phase2_sequence_report.json -> feature_columns"
+  retained_feature_columns:
+    - "total_event_count"
+    - "active_hours_count"
+    - "first_event_hour_sin"
+    - "first_event_hour_cos"
+    - "last_event_hour_sin"
+    - "last_event_hour_cos"
+    - "event_hour_sin_mean"
+    - "event_hour_cos_mean"
+    - "event_hour_concentration"
+    - "is_weekend"
+    - "day_of_week_sin"
+    - "day_of_week_cos"
+    - "weekend_event_count"
+    - "hour_bin_00_03_share"
+    - "hour_bin_04_07_share"
+    - "hour_bin_08_11_share"
+    - "hour_bin_12_15_share"
+    - "hour_bin_16_19_share"
+    - "hour_bin_20_23_share"
+    - "active_source_count"
+    - "source_activity_entropy"
+    - "logon_event_count"
+    - "logon_active_hours_count"
+    - "logon_first_hour_sin"
+    - "logon_first_hour_cos"
+    - "logon_last_hour_sin"
+    - "logon_last_hour_cos"
+    - "logon_weekend_event_count"
+    - "logon_unique_pc_count"
+    - "logon_new_pc_count"
+    - "logon_event_count_deviation"
+    - "logon_count"
+    - "logoff_count"
+    - "device_event_count"
+    - "device_active_hours_count"
+    - "device_first_hour_sin"
+    - "device_first_hour_cos"
+    - "device_last_hour_sin"
+    - "device_last_hour_cos"
+    - "device_weekend_event_count"
+    - "device_unique_pc_count"
+    - "device_new_pc_count"
+    - "device_event_count_deviation"
+    - "device_connect_count"
+    - "device_disconnect_count"
+    - "device_file_tree_nonempty_count"
+    - "device_file_tree_entry_count"
+    - "device_file_tree_max_entries"
+    - "device_file_tree_max_depth"
+    - "device_unique_drive_count"
+    - "file_event_count"
+    - "file_active_hours_count"
+    - "file_first_hour_sin"
+    - "file_first_hour_cos"
+    - "file_last_hour_sin"
+    - "file_last_hour_cos"
+    - "file_weekend_event_count"
+    - "file_unique_pc_count"
+    - "file_new_pc_count"
+    - "file_event_count_deviation"
+    - "file_open_count"
+    - "file_write_count"
+    - "file_to_removable_count"
+    - "file_from_removable_count"
+    - "file_removable_activity_count"
+    - "file_unique_file_count"
+    - "file_unique_extension_count"
+    - "file_document_count"
+    - "file_pdf_count"
+    - "file_image_count"
+    - "file_text_count"
+    - "file_archive_count"
+    - "file_executable_count"
+    - "file_new_extension_count"
+    - "file_new_category_count"
+    - "email_event_count"
+    - "email_active_hours_count"
+    - "email_first_hour_sin"
+    - "email_first_hour_cos"
+    - "email_last_hour_sin"
+    - "email_last_hour_cos"
+    - "email_weekend_event_count"
+    - "email_unique_pc_count"
+    - "email_new_pc_count"
+    - "email_event_count_deviation"
+    - "email_send_count"
+    - "email_receive_count"
+    - "email_to_recipient_count"
+    - "email_cc_recipient_count"
+    - "email_bcc_recipient_count"
+    - "email_unique_recipient_count"
+    - "email_unique_sender_count"
+    - "emails_with_attachments_count"
+    - "total_attachment_count"
+    - "multi_recipient_email_count"
+    - "email_sent_size_total_log1p"
+    - "email_sent_size_mean_log1p"
+    - "email_received_size_total_log1p"
+    - "email_received_size_mean_log1p"
+    - "email_new_recipient_count"
+    - "http_event_count"
+    - "http_active_hours_count"
+    - "http_first_hour_sin"
+    - "http_first_hour_cos"
+    - "http_last_hour_sin"
+    - "http_last_hour_cos"
+    - "http_weekend_event_count"
+    - "http_unique_pc_count"
+    - "http_new_pc_count"
+    - "http_event_count_deviation"
+    - "http_unique_host_count"
+    - "http_host_entropy"
+    - "http_top_host_share"
+    - "http_new_host_count"
+    - "total_event_count_deviation"
+  metadata_columns_not_scaled:
+    - "user_id"
+    - "date"
+    - "has_observed_events"
+    - "has_logon_events"
+    - "has_device_events"
+    - "has_file_events"
+    - "has_email_events"
+    - "has_http_events"
+    - "logon_source_available"
+    - "device_source_available"
+    - "file_source_available"
+    - "email_source_available"
+    - "http_source_available"
+    - "prior_active_days"
+    - "has_prior_active_history"
+    - "has_sufficient_personal_history"
+  sequence_representation:
+    sequence_length_days: 7
+    window_step_days: 1
+    feature_dimension: 115
+    windows:
+      train: 604268
+      validation: 194000
+      test: 196000
+    windows_cross_split_boundaries: false
+    windows_bridge_missing_calendar_days: false
+  policies:
+    causal_calendar_completion: "Starting on each user's first observed date, every subsequent calendar day through the global horizon has one row. Previously observed users without events receive explicit zero-activity rows; not-yet-observed users have no row and no row is invented before first observation."
+    past_only_user_history: "Per-user history and deviation statistics use only observations strictly before the evaluated date. No cross-user population fallback is used for Layer 1 history deviations; insufficient personal history is marked explicitly."
+    user_isolation: "All user-day keys are unique, entity novelty uses deterministic per-user 8-byte BLAKE2b hashes, and no user identity is used as a model feature."
+    source_availability: "Per-source availability is derived from label-free raw quality observed dates, distinguishing missing source data from observed zero activity."
+    raw_text_exclusion: "No raw email, URL, filename, address, participant identity, or content text is used as a model feature."
+    train_only_scaler: "StandardScaler is fitted on Train rows only (616268 rows), with metadata columns unscaled; constant features are dropped using Train only."
+    label_isolation: "No attack labels, incident periods, or answer files are used for feature engineering, normalization, panel completion, splitting, sequence construction, or Layer 1 validation."
+  validation_reports:
+    - "data/interim/phase2_temporal_split_report.json"
+    - "data/interim/phase2_preprocessing_report.json"
+    - "data/processed/sequences/phase2_sequence_report.json"
+  known_model_compatibility:
+    existing_bilstm_checkpoint_feature_count: 121
+    layer1_feature_dimension: 115
+    directly_compatible: false
+    note: "Existing BiLSTM checkpoints were trained with 121 input features and must not be loaded against the new 115-feature representation. Checkpoints remain preserved; updating the BiLSTM input contract and retraining label-free is the first required action of Layer 2."
+
+# ---------------------------------------------------------------------------
+# 5. Validation, component selection, and fusion policy
+# ---------------------------------------------------------------------------
+validation_policy:
+  label_free_only: true
+  validation_attack_labels_used_for_selection: false
+  component_f1_reported: false
+  incremental_validation_required_after_each_component: true
+  selection_block: "validation_subperiods.selection"
+  calibration_block: "validation_subperiods.calibration"
+  threshold_block: "validation_subperiods.threshold"
+  diagnostics:
+    - "representation_stability"
+    - "reconstruction_behavior"
+    - "cluster_stability_across_subsamples"
+    - "cluster_assignment_entropy"
+    - "minimum_cluster_support"
+    - "cluster_drift_distribution"
+    - "contrastive_alignment_and_uniformity_if_used"
+    - "user_identity_shortcut_diagnostics"
+    - "source_coverage"
+    - "gate_behavior_if_gated_fusion_is_used"
+    - "score_stability_across_seeds_and_subsamples"
+    - "missing_data_and_inactive_day_robustness"
+    - "no_silent_row_drop_or_nonfinite_scores"
+  selection_rule: "Advance or select a component only when its predefined label-free diagnostics are non-degenerate and stable; no attack labels, validation F1, cluster-purity labels, or test outcomes may be used."
+  fusion_policy:
+    current_legacy_weights_are_not_permanent: true
+    preferred_method: "Validation-empirical tail probabilities or reliability-aware calibrated combination; avoid unexplained fixed score weights if a calibrated alternative is available."
+    availability_normalization: "Missing channels must be represented explicitly and calibrated through the calibration block, not filled with incident information."
+    final_threshold_rule: "One pre-registered threshold from the frozen Validation threshold block; no selection of the best Test F1 across q90/q95/q97.5 or any other threshold set."
+  component_roles:
+    reconstruction_error:
+      role: "core_score_1"
+      status: "technically_justified_with_decoder_correction"
+      note: "Keep reconstruction error, but evaluate and later replace the repeated-single-latent decoder with a decoder that receives timestep information or a causal next-step objective."
+    personalized_cluster_assignment_drift:
+      role: "candidate_core_score_2"
+      status: "requires_implementation_and_incremental_validation"
+      terminology: "Personalized Cluster-Assignment Drift"
+      definition: "Jensen-Shannon divergence between the current window's soft cluster assignment and the user's own causal historical mean assignment."
+      temporal_construction:
+        current_assignment: "q_{u,t} from the frozen encoder and frozen cluster centers for window ending at t."
+        historical_windows: "Non-overlapping seven-day windows for the same user ending at t-7, t-14, t-21, and t-28."
+        maximum_reference_windows: 4
+        minimum_reference_windows: 2
+        overlapping_history_excluded: true
+        latest_reference_end_date_rule: "<= t-7"
+        divergence: "JSD(q_{u,t} || mean(q_historical_windows))"
+        missing_history_policy: "Mark score unavailable until at least two non-overlapping historical windows exist; do not backfill with future windows."
+        frozen_parameters_during_validation_and_test: true
+      warning: "Cluster-assignment change can reflect legitimate schedule or role changes; do not label drift itself as an attack."
+    contrastive_history_mismatch:
+      role: "candidate_extension_score_3"
+      status: "not_approved_as_proposed_requires_safe_redesign"
+      proposed_terminology: "Contrastive History Mismatch"
+      identified_failure_mode: "Using a current window as a positive paired with the user's historical norm can pull anomalous behavior toward the normal profile and suppress the deviation being detected; adjacent rolling windows also leak six of seven days."
+      smallest_safe_correction:
+        - "Do not train an InfoNCE objective that pulls the current evaluation window toward its own historical normal representation."
+        - "If a mismatch score is used, compute it on frozen representations against strictly non-overlapping prior history (latest end <= t-7) as an inference-time deviation score."
+        - "If contrastive pretraining is retained, use causal within-window augmentations such as feature/source masking or dropout, never overlapping adjacent windows as positives."
+        - "Treat other-user windows as unlabeled negatives that may contain false negatives; diagnose user-identity shortcuts before accepting the component."
+      acceptance_requirement: "Only proceed after label-free alignment/uniformity, identity-shortcut, non-overlap, and score-stability diagnostics are predefined and pass on the Validation selection block."
+    personal_profile:
+      role: "optional_reliability_aware_extension"
+      status: "existing_extension_not_automatic_core"
+      note: "Train-only and frozen; currently active-day-only with substantial population fallback. Must not enter as a fixed-weight score without reliability handling and incremental validation after the core is frozen."
+    deep_clustering:
+      role: "proposal_core_component"
+      status: "existing_IDEC_requires_validation_and_extension"
+      note: "Current IDEC minimizes reconstruction plus Student-t KL and scores radial distance from centers; it is not yet Personalized Cluster-Assignment Drift and has no explicit inter-cluster separation term."
+
+# ---------------------------------------------------------------------------
+# 6. Final evaluation and uncertainty
+# ---------------------------------------------------------------------------
+final_evaluation:
+  trigger: "Only after architecture, component set, calibration references, threshold, and alert rule are frozen."
+  frozen_threshold_rule: "Primary threshold = q95 of frozen complete-model scores on the Validation threshold block, computed without attack labels."
+  primary_threshold_quantile: 0.95
+  threshold_candidates_for_headline_selection: [0.95]
+  test_threshold_tuning_allowed: false
+  report_best_test_threshold_f1: false
+  metrics:
+    - "F1"
+    - "precision"
+    - "recall"
+    - "roc_auc"
+    - "average_precision"
+    - "alert_rate"
+  headline_f1_policy: "Only the overall complete-model F1 from the single frozen threshold may be the headline F1 result; component-level F1 is forbidden."
+  alert_rate_definition: "Alerts divided by evaluated user-days at the frozen threshold."
+  uncertainty:
+    dependence_acknowledged: "Adjacent seven-day windows overlap by six days and users contribute multiple correlated observations."
+    procedure: "User-cluster block bootstrap: resample users with replacement and, within each user, resample contiguous calendar blocks of at least seven days (circular moving-block bootstrap) so overlapping adjacent windows stay together."
+    replicates: 1000
+    confidence_level: 0.95
+    interval_type: "percentile"
+    note: "Report intervals for the complete model only at the final stage; do not treat windows as independent observations."
+  existing_artifacts_note: "Existing saved scoring reports used the full Validation split and three candidate quantiles; they are legacy evidence and are not the frozen final protocol."
+
+# ---------------------------------------------------------------------------
+# 7. Reproducibility
+# ---------------------------------------------------------------------------
+reproducibility:
+  random_seeds:
+    global: 42
+    existing_idec_training: 42
+  software_versions_recorded_at_contract_creation:
+    python: "3.14.4"
+    torch: "2.15.0+cu132"
+    numpy: "2.5.5"
+    pandas: "3.1.1"
+    scikit_learn: "1.9.1"
+    pyyaml: "6.0.4"
+  dataset_version: "CERT r5.2"
+  feature_contract:
+    current_version: "cert_r52_daily_115_v1"
+    candidate_feature_count: 116
+    final_retained_feature_count: 115
+    current_feature_count: 115
+    current_feature_dimension: 115
+    removed_constant_features:
+      - "file_other_count"
+    current_feature_order_hash: "6c7f650ed3bea1dbedb2607a244849900c6717d5e6374e77969389c31fe2f95b"
+    candidate_feature_order_hash: "8b2e7ff97d06138cb97ffbc6d562b9e607a429f479757f0d6acafc3770a1828d"
+    layer1_status: "VALIDATED AND PROMOTED. Canonical Layer 1 artifacts use the causal 115-feature representation; the previous 121-feature artifacts are replaced. Existing 121-feature BiLSTM checkpoints remain preserved and are not directly compatible; Layer 2 must update the BiLSTM input contract to 115 features and retrain without labels."
+  split_version: "cert_r52_chronological_60_20_20_v1"
+  model_configuration_version: "bilstm_ae_idec_r52_v1"
+  checkpoints:
+    baseline_bilstm_autoencoder:
+      path: "data/processed/model_training/bilstm_autoencoder_best.pt"
+      sha256: "fc420fe0bec418b6192debcaaa7fdde180e2c98ff36c2a2d16c005f6a3956a18"
+      history_path: "data/processed/model_training/bilstm_autoencoder_history.json"
+      history_sha256: "8394452d6d7a22d70f6a6a8b46d1c5b615ccea51423bfd3b3f5b1234d0624b02"
+    bilstm_idec:
+      path: "data/processed/model_training/bilstm_idec_best.pt"
+      sha256: "680ff5949aee274b3806d4de96f5c8e9e260581a29625af588db65ef94258eb0"
+      history_path: "data/processed/model_training/bilstm_idec_history.json"
+      history_sha256: "e802100c13f2901a7469dda56fd0c79cd7eeaf1a3ea9df6e3234d0a418c43398"
+    layer2_compatibility:
+      existing_input_features: 121
+      current_layer1_input_features: 115
+      directly_compatible: false
+      required_first_action: "Update the BiLSTM model input contract to 115 features, inspect architecture compatibility, initialize the appropriate model, and retrain without using attack labels; preserve the existing checkpoints until Layer 2 is validated."
+  threshold_protocol: "Frozen q95 of label-free Validation threshold-block fused scores; single pre-registered operating point."
+  code_revision:
+    git_branch: "research/improvements"
+    git_head: "eec414790619ede96be879b38366470fc59237de"
+    working_tree_dirty_at_contract_creation: true
+    note: "Uncommitted local modifications and untracked files are preserved; the commit hash identifies the base, not a clean snapshot."
+  record_policy: "Do not overwrite prior configurations, histories, scoring reports, checkpoints, or evaluation records. New runs must write new versioned artifacts."
+
+# ---------------------------------------------------------------------------
+# 8. Known evidence gaps and legacy caveats
+# ---------------------------------------------------------------------------
+known_gaps:
+  - "No saved evaluation JSON containing the previously reported complete-model F1 values was found; no metric was recomputed in this setup task."
+  - "Personal Profile artifacts disagree: personal_profile/personal_profile_report.json reports 236000 profile rows with hybrid=103748, population_fallback=90093, personal_shrunk=42159; personal_profile_cert_experiment_01 reports personal=135885, hybrid=56182, population_fallback=43933. Treat personal_profile/ as canonical and the experiment_01 directory as legacy."
+  - "Existing IDEC and baseline scoring artifacts reused the full Validation split for model selection, calibration, and thresholds; future runs must use the chronological Validation subperiods defined above."
+  - "Layer 1 causal calendar completion and the 115-feature representation are validated and promoted; existing 121-feature BiLSTM checkpoints are intentionally not directly compatible and must be preserved until Layer 2 updates the input contract and retrains label-free."
+  - "All current Validation and Test users appear in Train; cold-start detection remains untested."
