@@ -1351,6 +1351,231 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
         self.assertTrue(pd.isna(scored.loc[0, "occurrence_logon"]))
         self.assertEqual(int(scored.loc[0, "occurrence_family_count_logon"]), 0)
 
+    @staticmethod
+    def _chronological_reference_panel() -> tuple[pd.DataFrame, list[str]]:
+        features = [
+            "logon_event_count",
+            "device_event_count",
+            "file_event_count",
+            "email_event_count",
+            "http_event_count",
+            "active_hours_count",
+            "total_event_count",
+        ]
+        dates = pd.date_range("2020-01-06", periods=36, freq="D")
+        rows = []
+        for user_index, user_id in enumerate(("u1", "u2")):
+            for day_index, date in enumerate(dates):
+                rows.append({
+                    "user_id": user_id,
+                    "date": date,
+                    "has_observed_events": True,
+                    "logon_event_count": float((day_index + user_index) % 4),
+                    "device_event_count": float((day_index + 1) % 3),
+                    "file_event_count": float((day_index + 2) % 5),
+                    "email_event_count": float((day_index * 2) % 6),
+                    "http_event_count": float((day_index + 3) % 7),
+                    "active_hours_count": float(1 + day_index % 4),
+                    "total_event_count": float(5 + (day_index * 3 + user_index) % 15),
+                })
+        return pd.DataFrame(rows), features
+
+    def test_train_group_references_are_chronological_and_out_of_sample(self):
+        train, features = self._chronological_reference_panel()
+        reference_scores, metadata = pp.build_train_reference_scores(
+            train,
+            features,
+            folds=2,
+        )
+
+        self.assertEqual(metadata["reference_source"], "Train only")
+        self.assertEqual(metadata["folds_used"], 2)
+        self.assertFalse(metadata["same_day_or_future_rows_used_for_profiles"])
+        self.assertFalse(metadata["validation_or_test_used"])
+
+        start_dates = train["date"].drop_duplicates().sort_values().to_list()
+        for fold in metadata["fold_details"]:
+            self.assertLess(fold["fit_date_end"], fold["score_date_start"])
+        first_holdout_start = start_dates[12]
+        self.assertGreaterEqual(
+            pd.Timestamp(reference_scores["date"].min()),
+            first_holdout_start,
+        )
+
+        references = pp.build_group_percentile_references(reference_scores)
+        for channel in ("occurrence", "magnitude"):
+            for group in pp.FEATURE_GROUPS:
+                self.assertIn(group, references[channel])
+                values = references[channel][group]
+                self.assertGreater(values.size, 0, (channel, group))
+                self.assertTrue(np.isfinite(values).all())
+                self.assertTrue(np.all(np.diff(values) >= 0))
+
+        # Future Train rows cannot influence earlier fold scores/profiles.
+        altered = train.copy()
+        last_block = altered["date"] >= start_dates[24]
+        for feature in features:
+            altered.loc[last_block, feature] = altered.loc[last_block, feature] * 50.0
+        altered_scores, altered_metadata = pp.build_train_reference_scores(
+            altered,
+            features,
+            folds=2,
+        )
+        first_fold_original = reference_scores.loc[
+            reference_scores["reference_fold"] == 1
+        ].reset_index(drop=True)
+        first_fold_altered = altered_scores.loc[
+            altered_scores["reference_fold"] == 1
+        ].reset_index(drop=True)
+        score_columns = [
+            f"{channel}_{group}"
+            for channel in ("occurrence", "magnitude")
+            for group in pp.FEATURE_GROUPS
+        ]
+        np.testing.assert_allclose(
+            first_fold_original[score_columns].to_numpy(dtype=float),
+            first_fold_altered[score_columns].to_numpy(dtype=float),
+            equal_nan=True,
+        )
+        self.assertEqual(
+            altered_metadata["fold_details"][0]["fit_date_end"],
+            metadata["fold_details"][0]["fit_date_end"],
+        )
+
+    def test_calibration_uses_frozen_train_references_and_preserves_support(self):
+        train, features = self._chronological_reference_panel()
+        references = pp.build_train_group_percentile_references(
+            train,
+            features,
+            folds=2,
+        )
+        profiles = pp.build_personal_profiles(train, features)
+        raw = pp.calculate_daily_scores(
+            train.tail(8).reset_index(drop=True),
+            profiles,
+            features,
+        )
+        before = raw.copy(deep=True)
+        reference_copies = {
+            channel: {
+                group: values.copy()
+                for group, values in group_refs.items()
+            }
+            for channel, group_refs in references.items()
+        }
+
+        calibrated = pp.apply_group_percentile_calibration(
+            raw,
+            references,
+            features=features,
+        )
+
+        # Raw group scores, family counts, coverage, and support survive.
+        for column in before.columns:
+            if pd.api.types.is_numeric_dtype(before[column]):
+                np.testing.assert_allclose(
+                    calibrated[column].to_numpy(dtype=float),
+                    before[column].to_numpy(dtype=float),
+                    equal_nan=True,
+                )
+            else:
+                pd.testing.assert_series_equal(
+                    calibrated[column],
+                    before[column],
+                )
+        for group in pp.FEATURE_GROUPS:
+            for channel in ("occurrence", "magnitude"):
+                percentile_column = f"{channel}_{group}_percentile"
+                self.assertIn(percentile_column, calibrated.columns)
+                expected = pp.empirical_percentile(
+                    before[f"{channel}_{group}"].to_numpy(dtype=float),
+                    references[channel][group],
+                )
+                np.testing.assert_allclose(
+                    calibrated[percentile_column].to_numpy(dtype=float),
+                    expected,
+                    equal_nan=True,
+                )
+                values = calibrated[percentile_column].dropna()
+                self.assertTrue(((values >= 0.0) & (values <= 1.0)).all())
+            self.assertIn(
+                f"occurrence_family_count_{group}",
+                calibrated.columns,
+            )
+            self.assertIn(
+                f"magnitude_family_count_{group}",
+                calibrated.columns,
+            )
+        self.assertTrue(
+            np.isfinite(calibrated["personal_daily_score"]).all()
+        )
+        for channel, group_refs in references.items():
+            for group, values in group_refs.items():
+                np.testing.assert_array_equal(
+                    values,
+                    reference_copies[channel][group],
+                )
+
+        # Changing the validation frame cannot change a target's calibration
+        # when frozen Train references are supplied.
+        validation_a = raw.copy(deep=True)
+        validation_b = raw.copy(deep=True)
+        validation_b["occurrence_logon"] = (
+            validation_b["occurrence_logon"] * 100.0 + 50.0
+        )
+        target_a, target_b = raw.copy(deep=True), raw.copy(deep=True)
+        calibrated_a, calibrated_target_a = pp.calibrate_daily_scores(
+            validation_a,
+            target_a,
+            references=references,
+            features=features,
+        )
+        _, calibrated_target_b = pp.calibrate_daily_scores(
+            validation_b,
+            target_b,
+            references=references,
+            features=features,
+        )
+        for column in (
+            "occurrence_raw_percentile",
+            "magnitude_raw_percentile",
+            "personal_daily_score",
+            "occurrence_logon_percentile",
+            "magnitude_logon_percentile",
+        ):
+            np.testing.assert_allclose(
+                calibrated_target_a[column].to_numpy(dtype=float),
+                calibrated_target_b[column].to_numpy(dtype=float),
+                equal_nan=True,
+            )
+        self.assertIn("occurrence_raw_percentile", calibrated_a.columns)
+
+        # A missing reference leaves that group percentile as NaN, never 0.
+        incomplete_references = {
+            "occurrence": dict(references["occurrence"]),
+            "magnitude": dict(references["magnitude"]),
+        }
+        del incomplete_references["occurrence"]["file"]
+        incomplete = pp.apply_group_percentile_calibration(
+            raw,
+            incomplete_references,
+            features=features,
+        )
+        self.assertTrue(
+            incomplete["occurrence_file_percentile"].isna().all()
+        )
+        self.assertTrue(
+            incomplete["personal_daily_score"].notna().all()
+        )
+
+    def test_train_reference_builder_rejects_single_date(self):
+        train, features = self._chronological_reference_panel()
+        one_date = train.loc[
+            train["date"] == train["date"].min()
+        ].reset_index(drop=True)
+        with self.assertRaisesRegex(ValueError, "at least two unique dates"):
+            pp.build_train_reference_scores(one_date, features)
+
 
 # ============================================================
 # TEST RUNNER

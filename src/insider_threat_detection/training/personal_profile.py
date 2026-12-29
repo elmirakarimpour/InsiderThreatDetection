@@ -141,8 +141,10 @@ WINDOW_MEAN_WEIGHT = 0.50
 # families with finite scores on the row (never zero-padded).
 FAMILY_TOP_K = 2
 
-USER_CALIBRATION_PRIOR_STRENGTH = 30.0
-MIN_USER_CALIBRATION_WINDOWS = 10
+# Frozen group-percentile references are built from chronological expanding
+# out-of-sample Train scores. Each held-out Train date block is scored only
+# with profiles fitted on strictly earlier Train dates.
+TRAIN_REFERENCE_FOLDS = 2
 
 ALERT_QUANTILES = (
     0.90,
@@ -576,6 +578,43 @@ def feature_family(feature: str) -> str:
             break
     stem = stem.strip("_") or "miscellaneous"
     return f"{group}:{stem}"
+
+
+def families_by_source_group(
+    features: list[str],
+) -> dict[str, list[str]]:
+    family_keys = {
+        (feature_group(feature), feature_family(feature))
+        for feature in features
+        if not is_calendar_feature(feature)
+    }
+    return {
+        group: sorted(
+            family_name
+            for group_name, family_name in family_keys
+            if group_name == group
+        )
+        for group in FEATURE_GROUPS
+    }
+
+
+def source_group_weights(
+    features: list[str],
+) -> dict[str, float]:
+    families = families_by_source_group(features)
+    raw_weights = {
+        group: float(np.sqrt(len(families[group])))
+        for group in FEATURE_GROUPS
+    }
+    total = sum(raw_weights.values())
+    if not np.isfinite(total) or total <= 0.0:
+        raise ValueError(
+            "Cannot derive source-group weights without behavioral families."
+        )
+    return {
+        group: raw_weights[group] / total
+        for group in FEATURE_GROUPS
+    }
 
 
 # ============================================================================
@@ -2239,24 +2278,8 @@ def calculate_daily_scores(
     magnitude_family_sums: dict[tuple[str, str], np.ndarray] = {}
     magnitude_family_counts: dict[tuple[str, str], np.ndarray] = {}
 
-    family_keys = {
-        (feature_group(feature), feature_family(feature))
-        for feature in features
-        if not is_calendar_feature(feature)
-    }
-    families_by_group = {
-        group: sorted(key[1] for key in family_keys if key[0] == group)
-        for group in FEATURE_GROUPS
-    }
-    raw_group_weights = {
-        group: float(np.sqrt(len(families_by_group[group])))
-        for group in FEATURE_GROUPS
-    }
-    group_weight_total = sum(raw_group_weights.values())
-    group_weights = {
-        group: raw_group_weights[group] / group_weight_total
-        for group in FEATURE_GROUPS
-    }
+    families_by_group = families_by_source_group(features)
+    group_weights = source_group_weights(features)
 
     population_fallback_count = np.zeros(
         row_count,
@@ -2704,7 +2727,7 @@ def empirical_percentile(
 
     if reference.size == 0:
         raise ValueError(
-            "Cannot calibrate against an empty Validation reference."
+            "Cannot calibrate against an empty reference."
         )
 
     result = np.full(
@@ -2735,95 +2758,372 @@ def empirical_percentile(
     return result
 
 
-def _calibrate_channel_by_user(
-    validation: pd.DataFrame,
-    target: pd.DataFrame,
-    channel: str,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Calibrate with frozen Validation ranks and shrunk user-specific ranks."""
-    global_reference = validation[channel].to_numpy(dtype=float)
-    valid_global = global_reference[np.isfinite(global_reference)]
-    if not valid_global.size:
-        return (
-            np.full(len(validation), np.nan),
-            np.full(len(target), np.nan),
+def build_group_percentile_references(
+    reference_scores: pd.DataFrame,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Freeze sorted source-group score references from scored Train rows."""
+    references: dict[str, dict[str, np.ndarray]] = {
+        channel: {}
+        for channel in ("occurrence", "magnitude")
+    }
+
+    for channel in references:
+        for group in FEATURE_GROUPS:
+            column = f"{channel}_{group}"
+            if column not in reference_scores.columns:
+                continue
+            values = pd.to_numeric(
+                reference_scores[column],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            values = values[np.isfinite(values)]
+            if values.size:
+                references[channel][group] = np.sort(values)
+    return references
+
+
+def build_train_reference_scores(
+    train: pd.DataFrame,
+    features: list[str],
+    folds: int = TRAIN_REFERENCE_FOLDS,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Build chronological out-of-sample Train source-group raw scores.
+
+    Unique Train dates are split into contiguous blocks. Each holdout block is
+    scored with profiles fitted on strictly earlier Train blocks using an
+    expanding window. There is no same-day, future-row, Validation, or Test
+    information in any fitted profile or score. Users not yet observed in the
+    fitting window are excluded from that fold's holdout support.
+    """
+    validate_feature_schema(features)
+
+    behavioral_features = [
+        feature
+        for feature in features
+        if not is_calendar_feature(feature)
+    ]
+    if not behavioral_features:
+        raise ValueError(
+            "Cannot build Train reference scores without behavioral features."
+        )
+    if int(folds) < 1:
+        raise ValueError("Train reference folds must be at least 1.")
+
+    required_columns = {
+        "user_id",
+        "date",
+        "has_observed_events",
+        *behavioral_features,
+    }
+    missing = sorted(required_columns - set(train.columns))
+    if missing:
+        raise ValueError(
+            f"Train reference scoring requires columns: {missing}"
         )
 
-    validation_global = empirical_percentile(global_reference, valid_global)
-    target_global = empirical_percentile(
-        target[channel].to_numpy(dtype=float), valid_global
+    dates = np.sort(
+        pd.to_datetime(train["date"]).dt.normalize().unique()
+    )
+    if len(dates) < 2:
+        raise ValueError(
+            "Chronological out-of-sample Train references require at least "
+            "two unique dates."
+        )
+
+    folds_used = min(int(folds), len(dates) - 1)
+    date_blocks = np.array_split(dates, folds_used + 1)
+    row_dates = pd.to_datetime(train["date"]).dt.normalize()
+    observed_mask = _support_boolean_mask(
+        train["has_observed_events"],
+        "has_observed_events",
+    )
+    raw_group_columns = [
+        f"{channel}_{group}"
+        for channel in ("occurrence", "magnitude")
+        for group in FEATURE_GROUPS
+    ]
+    reference_frames = []
+    fold_details = []
+
+    for fold_index in range(1, folds_used + 1):
+        fit_end = pd.Timestamp(date_blocks[fold_index - 1][-1])
+        score_start = pd.Timestamp(date_blocks[fold_index][0])
+        score_end = pd.Timestamp(date_blocks[fold_index][-1])
+
+        fit_mask = row_dates <= fit_end
+        score_mask = (
+            (row_dates > fit_end)
+            & (row_dates <= score_end)
+            & observed_mask
+        )
+        fit_panel = train.loc[fit_mask].reset_index(drop=True)
+        score_panel = train.loc[score_mask].reset_index(drop=True)
+
+        if fit_panel.empty or score_panel.empty:
+            continue
+
+        fit_users = set(
+            fit_panel["user_id"].astype(str).unique()
+        )
+        score_users = score_panel["user_id"].astype(str)
+        score_panel = score_panel.loc[
+            score_users.isin(fit_users)
+        ].reset_index(drop=True)
+        if score_panel.empty:
+            continue
+
+        profiles = build_personal_profiles(
+            fit_panel,
+            behavioral_features,
+        )
+        scored = calculate_daily_scores(
+            score_panel,
+            profiles,
+            behavioral_features,
+        )
+
+        fold_frame = scored[
+            [
+                "user_id",
+                "date",
+                "has_observed_events",
+                *raw_group_columns,
+            ]
+        ].copy()
+        fold_frame["reference_fold"] = fold_index
+        reference_frames.append(fold_frame)
+
+        finite_reference_counts = {
+            column: int(
+                np.isfinite(
+                    pd.to_numeric(
+                        fold_frame[column],
+                        errors="coerce",
+                    ).to_numpy(dtype=float)
+                ).sum()
+            )
+            for column in raw_group_columns
+        }
+        fold_details.append({
+            "fold": fold_index,
+            "fit_date_start": str(
+                pd.Timestamp(fit_panel["date"].min()).date()
+            ),
+            "fit_date_end": str(fit_end.date()),
+            "score_date_start": str(score_start.date()),
+            "score_date_end": str(score_end.date()),
+            "fit_rows": int(len(fit_panel)),
+            "score_rows": int(len(fold_frame)),
+            "score_users": int(fold_frame["user_id"].nunique()),
+            "finite_reference_counts": finite_reference_counts,
+        })
+
+        del fit_panel, score_panel, profiles, scored
+
+    if not reference_frames:
+        raise RuntimeError(
+            "No chronological out-of-sample Train reference scores were built."
+        )
+
+    reference_scores = pd.concat(
+        reference_frames,
+        ignore_index=True,
+    )
+    metadata = {
+        "method": (
+            "expanding-window chronological out-of-sample Train profiles "
+            "and source-group scores"
+        ),
+        "reference_source": "Train only",
+        "same_day_or_future_rows_used_for_profiles": False,
+        "validation_or_test_used": False,
+        "folds_requested": int(folds),
+        "folds_used": int(len(fold_details)),
+        "scored_rows": int(len(reference_scores)),
+        "score_date_start": str(
+            pd.Timestamp(reference_scores["date"].min()).date()
+        ),
+        "score_date_end": str(
+            pd.Timestamp(reference_scores["date"].max()).date()
+        ),
+        "fold_details": fold_details,
+    }
+    return reference_scores, metadata
+
+
+def build_train_group_percentile_references(
+    train: pd.DataFrame,
+    features: list[str],
+    folds: int = TRAIN_REFERENCE_FOLDS,
+    include_metadata: bool = False,
+) -> (
+    dict[str, dict[str, np.ndarray]]
+    | tuple[dict[str, dict[str, np.ndarray]], dict[str, Any]]
+):
+    reference_scores, metadata = build_train_reference_scores(
+        train,
+        features,
+        folds=folds,
+    )
+    references = build_group_percentile_references(reference_scores)
+    if include_metadata:
+        return references, metadata
+    return references
+
+
+def _calibration_group_weights(
+    features: list[str] | None,
+) -> dict[str, float]:
+    if features is not None:
+        validate_feature_schema(features)
+        selected = list(features)
+    else:
+        selected = [
+            feature
+            for feature in CANONICAL_RETAINED_FEATURES
+            if not is_calendar_feature(feature)
+        ]
+    if not selected:
+        raise ValueError(
+            "Calibration requires behavioral features or the canonical "
+            "Layer 1 feature manifest."
+        )
+    return source_group_weights(selected)
+
+
+def apply_group_percentile_calibration(
+    frame: pd.DataFrame,
+    references: dict[str, dict[str, np.ndarray]],
+    features: list[str] | None = None,
+) -> pd.DataFrame:
+    """Map raw source-group scores to frozen Train percentile references.
+
+    All raw group scores, family counts, coverage, availability, and support
+    columns are preserved unchanged. Missing group references or unavailable
+    raw group scores remain NaN and are never zero-filled.
+    """
+    calibrated = frame.copy()
+    group_weights = _calibration_group_weights(features)
+
+    for channel in ("occurrence", "magnitude"):
+        channel_reference = references.get(channel, {})
+        weighted_total = np.zeros(len(calibrated), dtype=float)
+        available_weight = np.zeros(len(calibrated), dtype=float)
+
+        for group in FEATURE_GROUPS:
+            raw_column = f"{channel}_{group}"
+            percentile_column = f"{raw_column}_percentile"
+            if raw_column in calibrated.columns:
+                raw_values = pd.to_numeric(
+                    calibrated[raw_column],
+                    errors="coerce",
+                ).to_numpy(dtype=float)
+            else:
+                raw_values = np.full(len(calibrated), np.nan)
+
+            reference = channel_reference.get(group)
+            if reference is not None and np.asarray(reference).size:
+                group_percentile = empirical_percentile(
+                    raw_values,
+                    reference,
+                )
+            else:
+                group_percentile = np.full(
+                    len(calibrated),
+                    np.nan,
+                    dtype=float,
+                )
+
+            calibrated[percentile_column] = group_percentile
+            valid = np.isfinite(group_percentile)
+            weight = group_weights[group]
+            weighted_total += np.where(
+                valid,
+                group_percentile * weight,
+                0.0,
+            )
+            available_weight += (
+                valid.astype(float) * weight
+            )
+
+        calibrated[f"{channel}_group_percentile_coverage"] = (
+            available_weight
+        )
+        calibrated[f"{channel}_raw_percentile"] = np.divide(
+            weighted_total,
+            available_weight,
+            out=np.full(len(calibrated), np.nan, dtype=float),
+            where=available_weight > 0,
+        )
+
+    occurrence = calibrated["occurrence_raw_percentile"].to_numpy(
+        dtype=float
+    )
+    magnitude = calibrated["magnitude_raw_percentile"].to_numpy(
+        dtype=float
+    )
+    occurrence_valid = np.isfinite(occurrence)
+    magnitude_valid = np.isfinite(magnitude)
+
+    weighted_sum = (
+        OCCURRENCE_WEIGHT * np.where(occurrence_valid, occurrence, 0.0)
+        + MAGNITUDE_WEIGHT * np.where(magnitude_valid, magnitude, 0.0)
+    )
+    available_weight = (
+        OCCURRENCE_WEIGHT * occurrence_valid.astype(float)
+        + MAGNITUDE_WEIGHT * magnitude_valid.astype(float)
+    )
+    calibrated["personal_daily_score"] = np.divide(
+        weighted_sum,
+        available_weight,
+        out=np.full(len(calibrated), np.nan),
+        where=available_weight > 0,
     )
 
-    user_references: dict[str, np.ndarray] = {}
-    for user_id, group in validation.groupby("user_id", sort=False, observed=True):
-        values = group[channel].to_numpy(dtype=float)
-        values = values[np.isfinite(values)]
-        if values.size >= MIN_USER_CALIBRATION_WINDOWS:
-            user_references[str(user_id)] = np.sort(values)
-
-    def blend(frame: pd.DataFrame, global_rank: np.ndarray) -> np.ndarray:
-        output = global_rank.copy()
-        users = frame["user_id"].astype(str).to_numpy()
-        raw_values = frame[channel].to_numpy(dtype=float)
-        valid = np.isfinite(raw_values)
-        for user_id in pd.unique(users[valid]):
-            ref = user_references.get(str(user_id))
-            if ref is None or ref.size < MIN_USER_CALIBRATION_WINDOWS:
-                continue
-            positions = np.flatnonzero(valid & (users == user_id))
-            personal_rank = empirical_percentile(raw_values[positions], ref)
-            weight = ref.size / (ref.size + USER_CALIBRATION_PRIOR_STRENGTH)
-            output[positions] = (
-                weight * personal_rank
-                + (1.0 - weight) * global_rank[positions]
-            )
-        output[~valid] = np.nan
-        return output
-
-    return blend(validation, validation_global), blend(target, target_global)
+    observed = _support_boolean_mask(
+        calibrated["has_observed_events"],
+        "has_observed_events",
+    )
+    if (
+        calibrated.loc[observed, "personal_daily_score"]
+        .isna()
+        .any()
+    ):
+        raise RuntimeError(
+            "Daily score fusion failed for an observed day."
+        )
+    calibrated.loc[~observed, "personal_daily_score"] = np.nan
+    return calibrated
 
 
 def calibrate_daily_scores(
     validation: pd.DataFrame,
     test: pd.DataFrame,
+    references: dict[str, dict[str, np.ndarray]] | None = None,
+    features: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    validation = validation.copy()
-    test = test.copy()
+    """Calibrate daily scores with frozen source-group percentile references.
 
-    for channel in ("occurrence_raw", "magnitude_raw"):
-        validation_rank, test_rank = _calibrate_channel_by_user(
-            validation, test, channel
-        )
-        validation[f"{channel}_percentile"] = validation_rank
-        test[f"{channel}_percentile"] = test_rank
+    Production callers must pass Train-only references built with
+    ``build_train_group_percentile_references``. If omitted, references are
+    derived from the supplied validation frame for backwards compatibility
+    with legacy callers; no per-user adaptation and no Test-derived
+    references are used.
+    """
+    if references is None:
+        references = build_group_percentile_references(validation)
 
-    for frame in (validation, test):
-        occurrence = frame["occurrence_raw_percentile"].to_numpy(dtype=float)
-        magnitude = frame["magnitude_raw_percentile"].to_numpy(dtype=float)
-        occurrence_valid = np.isfinite(occurrence)
-        magnitude_valid = np.isfinite(magnitude)
-
-        weighted_sum = (
-            OCCURRENCE_WEIGHT * np.where(occurrence_valid, occurrence, 0.0)
-            + MAGNITUDE_WEIGHT * np.where(magnitude_valid, magnitude, 0.0)
-        )
-        available_weight = (
-            OCCURRENCE_WEIGHT * occurrence_valid.astype(float)
-            + MAGNITUDE_WEIGHT * magnitude_valid.astype(float)
-        )
-        frame["personal_daily_score"] = np.divide(
-            weighted_sum,
-            available_weight,
-            out=np.full(len(frame), np.nan),
-            where=available_weight > 0,
-        )
-
-        observed = frame["has_observed_events"].to_numpy(dtype=bool)
-        if frame.loc[observed, "personal_daily_score"].isna().any():
-            raise RuntimeError("Daily score fusion failed for an observed day.")
-        frame.loc[~observed, "personal_daily_score"] = np.nan
-
-    return validation, test
+    calibrated_validation = apply_group_percentile_calibration(
+        validation,
+        references,
+        features=features,
+    )
+    calibrated_test = apply_group_percentile_calibration(
+        test,
+        references,
+        features=features,
+    )
+    return calibrated_validation, calibrated_test
 
 
 # ============================================================================
@@ -3337,6 +3637,15 @@ def run(
         ),
     }
 
+    (
+        group_percentile_references,
+        reference_metadata,
+    ) = build_train_group_percentile_references(
+        train,
+        behavioral_features,
+        include_metadata=True,
+    )
+
     del train
 
     # --------------------------------------------------------
@@ -3378,13 +3687,15 @@ def run(
     del test
 
     # --------------------------------------------------------
-    # VALIDATION-ONLY CALIBRATION
+    # FROZEN TRAIN-REFERENCE PERCENTILE CALIBRATION
     # --------------------------------------------------------
 
     validation_daily, test_daily = (
         calibrate_daily_scores(
             validation_daily,
             test_daily,
+            references=group_percentile_references,
+            features=behavioral_features,
         )
     )
 
@@ -3519,15 +3830,58 @@ def run(
 
             "population_reference_source": "Train only",
 
+            "score_percentile_reference_source": "Train only",
+
             "validation_profile_updates": False,
 
             "test_profile_updates": False,
+
+            "validation_percentile_reference_updates": False,
+
+            "test_percentile_reference_updates": False,
 
             "incident_labels_loaded": False,
 
             "incident_labels_used": False,
 
             "online_adaptation": False,
+        },
+
+        "calibration": {
+
+            "reference_source": "Train only",
+
+            "method": (
+                "frozen empirical source-group percentiles referenced to "
+                "chronological out-of-sample Train scores"
+            ),
+
+            "references": reference_metadata,
+
+            "validation_adaptation": False,
+
+            "test_adaptation": False,
+
+            "raw_group_scores_preserved": True,
+
+            "group_percentile_columns": (
+                "{occurrence,magnitude}_{group}_percentile"
+            ),
+
+            "group_percentile_coverage_columns": (
+                "{occurrence,magnitude}_group_percentile_coverage"
+            ),
+
+            "final_score_combination": (
+                "Within each channel, available source-group percentiles "
+                "are combined with fixed sqrt-family-count group weights "
+                "normalized over available calibrated groups (missing "
+                "groups remain explicit NaN and are never zero-filled). "
+                "The occurrence and magnitude channel percentiles are then "
+                "combined with the existing 0.45/0.55 weights normalized "
+                "over available channel percentiles to form "
+                "personal_daily_score."
+            ),
         },
 
         "occurrence_policy": {
@@ -3630,6 +3984,17 @@ def run(
             "daily_score_range": [0.0, 1.0],
 
             "window_days": WINDOW_SIZE,
+
+            "percentile_calibration_source": (
+                "Frozen chronological out-of-sample Train source-group "
+                "references only"
+            ),
+
+            "final_daily_score_combination": (
+                "source-group percentiles -> fixed-weight available-group "
+                "channel percentiles -> 0.45 occurrence / 0.55 magnitude "
+                "available-channel fusion"
+            ),
 
             "threshold_calibration_source": (
                 "Validation windows only"
