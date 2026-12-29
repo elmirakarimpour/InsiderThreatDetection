@@ -124,6 +124,11 @@ def create_synthetic_train() -> pd.DataFrame:
                 "user_id": user_id,
                 "date": date,
                 "has_observed_events": observed,
+                "has_prior_active_history": True,
+                **{
+                    f"{source}_source_available": 1
+                    for source in pp.SOURCE_ORDER
+                },
             }
 
             for feature in FEATURES:

@@ -49,6 +49,11 @@ def build_train_panel() -> pd.DataFrame:
                 "user_id": user,
                 "date": date,
                 "has_observed_events": True,
+                "has_prior_active_history": True,
+                **{
+                    f"{source}_source_available": 1
+                    for source in pp.SOURCE_ORDER
+                },
                 **values,
             })
 
@@ -62,6 +67,11 @@ def score_feature(profiles, user, feature, date, value):
         "user_id": user,
         "date": pd.Timestamp(date),
         "has_observed_events": True,
+        "has_prior_active_history": True,
+        **{
+            f"{source}_source_available": 1
+            for source in pp.SOURCE_ORDER
+        },
         feature: value,
     }])
 
@@ -135,6 +145,11 @@ def test_weekday_and_weekend_applicability_masks():
             "2020-03-08",
         ]),
         "has_observed_events": [True, True, True],
+        "has_prior_active_history": [True, True, True],
+        **{
+            f"{source}_source_available": [1, 1, 1]
+            for source in pp.SOURCE_ORDER
+        },
     })
 
     everyday_occ, everyday_mag = pp.feature_applicability_masks(
@@ -164,3 +179,87 @@ def test_weekday_and_weekend_applicability_masks():
     np.testing.assert_array_equal(
         weekend_mag, [False, True, True]
     )
+
+
+def test_weekend_occurrence_distinguishes_zero_unavailable_and_history():
+    panel = pd.DataFrame({
+        "user_id": ["u1"] * 5,
+        "date": pd.to_datetime([
+            "2020-03-07",  # Saturday: explicit inactive zero
+            "2020-03-08",  # Sunday: observed positive
+            "2020-03-14",  # Saturday: Logon unavailable
+            "2020-03-15",  # Sunday: outside observation history
+            "2020-03-16",  # Monday: outside weekend stratum
+        ]),
+        "has_observed_events": [False, True, True, False, True],
+        "has_prior_active_history": [True, True, True, False, True],
+        "logon_source_available": [1, 1, 0, 1, 1],
+        "device_source_available": [1, 1, 1, 1, 1],
+        "file_source_available": [1, 1, 1, 1, 1],
+        "email_source_available": [1, 1, 1, 1, 1],
+        "http_source_available": [1, 1, 1, 1, 1],
+        "weekend_event_count": [0.0, 2.0, 0.0, 0.0, 0.0],
+        "logon_weekend_event_count": [0.0, 2.0, 0.0, 0.0, 0.0],
+        "file_weekend_event_count": [0.0, 2.0, 0.0, 0.0, 0.0],
+    })
+
+    aggregate_status = pp.weekend_occurrence_status(
+        panel, "weekend_event_count"
+    )
+    logon_status = pp.weekend_occurrence_status(
+        panel, "logon_weekend_event_count"
+    )
+    file_status = pp.weekend_occurrence_status(
+        panel, "file_weekend_event_count"
+    )
+
+    np.testing.assert_array_equal(
+        aggregate_status,
+        [
+            "observable_zero",
+            "observable_positive",
+            "unavailable_source",
+            "outside_observation_history",
+            "not_weekend",
+        ],
+    )
+    assert logon_status[2] == "unavailable_source"
+    # Source-specific behavior is governed by that source's availability.
+    assert file_status[2] == "observable_zero"
+
+    occurrence, magnitude = pp.feature_applicability_masks(
+        panel,
+        "weekend_event_count",
+    )
+    np.testing.assert_array_equal(
+        occurrence, [True, True, False, False, False]
+    )
+    np.testing.assert_array_equal(
+        magnitude, [False, True, False, False, False]
+    )
+
+    profiles = pp.build_personal_profiles(
+        panel,
+        ["weekend_event_count", "logon_weekend_event_count"],
+    ).set_index("feature")
+    aggregate = profiles.loc["weekend_event_count"]
+    assert aggregate["personal_occurrence_days"] == 2
+    assert aggregate["personal_occurrence_events"] == 1
+    assert aggregate["personal_occurrence_rate"] == 0.5
+
+    # The unavailable Logon row is not a fabricated zero; only the first two
+    # eligible weekends contribute to the Logon occurrence domain.
+    logon = profiles.loc["logon_weekend_event_count"]
+    assert logon["personal_occurrence_days"] == 2
+    assert logon["personal_occurrence_events"] == 1
+    assert logon["personal_occurrence_rate"] == 0.5
+
+    incomplete = panel.drop(columns=["http_source_available"])
+    try:
+        pp.feature_applicability_masks(incomplete, "weekend_event_count")
+    except ValueError as error:
+        assert "source_available" in str(error)
+    else:
+        raise AssertionError(
+            "Missing weekend source-availability metadata must fail loudly."
+        )

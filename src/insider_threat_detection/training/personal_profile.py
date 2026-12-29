@@ -202,11 +202,28 @@ SOURCE_TEMPORAL_PARENTS = {
 }
 
 
+SOURCE_ORDER = ("logon", "device", "file", "email", "http")
+
+WEEKEND_SOURCE_FEATURES = {
+    "logon_weekend_event_count": "logon",
+    "device_weekend_event_count": "device",
+    "file_weekend_event_count": "file",
+    "email_weekend_event_count": "email",
+    "http_weekend_event_count": "http",
+}
+
 WEEKEND_OCCURRENCE_FEATURES = frozenset({
     "weekend_event_count",
     *SOURCE_TEMPORAL_PARENTS,
 })
 
+WEEKEND_SUPPORT_COLUMNS = frozenset({
+    *(
+        f"{source}_source_available"
+        for source in SOURCE_ORDER
+    ),
+    "has_prior_active_history",
+})
 
 OCCURRENCE_REFERENCE_REGISTRY = {
     feature: "weekend"
@@ -417,6 +434,17 @@ def validate_registry_consistency() -> None:
                 f"parent feature: {parent}"
             )
 
+    if set(WEEKEND_SOURCE_FEATURES) != set(SOURCE_TEMPORAL_PARENTS):
+        raise ValueError(
+            "Weekend source-feature registry does not match source "
+            "temporal parent registry."
+        )
+    if not WEEKEND_SUPPORT_COLUMNS.issubset(SUPPORT_COLUMNS):
+        raise ValueError(
+            "Weekend support metadata includes unknown columns: "
+            f"{sorted(WEEKEND_SUPPORT_COLUMNS - SUPPORT_COLUMNS)}"
+        )
+
     for feature in CANONICAL_RETAINED_FEATURES:
         if feature_domain(feature) not in {
             "calendar",
@@ -626,6 +654,150 @@ def feature_stratum_mask(
     )
 
 
+def _support_boolean_mask(
+    series: pd.Series,
+    column: str,
+) -> np.ndarray:
+    if pd.api.types.is_bool_dtype(series):
+        return series.to_numpy(dtype=bool)
+
+    numeric = pd.to_numeric(series, errors="coerce")
+    numeric_valid = numeric.notna()
+    values = numeric.to_numpy(dtype=float)
+    if numeric_valid.all():
+        if not np.isin(values, [0.0, 1.0]).all():
+            raise ValueError(
+                f"Invalid binary metadata values in {column}."
+            )
+        return values.astype(bool)
+
+    normalized = (
+        series.astype("string")
+        .str.strip()
+        .str.lower()
+        .map({"true": True, "false": False, "1": True, "0": False})
+    )
+    if normalized.isna().any():
+        raise ValueError(
+            f"Invalid binary metadata values in {column}."
+        )
+    return normalized.to_numpy(dtype=bool)
+
+
+def _weekend_required_sources(feature: str) -> tuple[str, ...]:
+    if feature == "weekend_event_count":
+        return SOURCE_ORDER
+    if feature in WEEKEND_SOURCE_FEATURES:
+        return (WEEKEND_SOURCE_FEATURES[feature],)
+    raise ValueError(
+        f"Not a canonical weekend occurrence feature: {feature}"
+    )
+
+
+def weekend_occurrence_status(
+    panel: pd.DataFrame,
+    feature: str,
+    values: np.ndarray | None = None,
+) -> np.ndarray:
+    """Classify every existing user-day row for weekend occurrence.
+
+    The canonical Layer 1 panel is causally complete from a user's first
+    observed date onward. A row absent from that panel is outside observation
+    history and is never fabricated or counted as an observed zero.
+
+    Within existing rows:
+      - observable_positive / observable_zero: weekend, in observation
+        history, and all required sources are available. Observable zero
+        includes both active-source zero days and explicit inactive zero
+        user-days.
+      - unavailable_source: weekend row where a required source-availability
+        flag is zero; its value must not be interpreted as a true zero.
+      - outside_observation_history: no observed or prior active history.
+      - not_weekend: weekday row, outside the weekend stratum.
+      - invalid_value: non-finite feature value.
+    """
+    validate_feature_schema([feature])
+    required_sources = _weekend_required_sources(feature)
+
+    required_columns = {
+        "date",
+        "has_observed_events",
+        "has_prior_active_history",
+        *(f"{source}_source_available" for source in required_sources),
+    }
+    missing = sorted(required_columns - set(panel.columns))
+    if missing:
+        raise ValueError(
+            f"{feature} weekend occurrence requires metadata columns: "
+            f"{missing}"
+        )
+
+    day = pd.to_datetime(panel["date"]).dt.day_of_week.to_numpy()
+    weekend = day >= 5
+    observed = _support_boolean_mask(
+        panel["has_observed_events"],
+        "has_observed_events",
+    )
+    prior_history = _support_boolean_mask(
+        panel["has_prior_active_history"],
+        "has_prior_active_history",
+    )
+    in_observation_history = observed | prior_history
+
+    available = np.ones(len(panel), dtype=bool)
+    for source in required_sources:
+        available &= _support_boolean_mask(
+            panel[f"{source}_source_available"],
+            f"{source}_source_available",
+        )
+
+    if values is None:
+        values = pd.to_numeric(
+            panel[feature],
+            errors="coerce",
+        ).to_numpy(dtype=float)
+    else:
+        values = np.asarray(values, dtype=float)
+        if values.shape != (len(panel),):
+            raise ValueError(
+                f"Invalid weekend values shape for {feature}."
+            )
+    finite = np.isfinite(values)
+
+    status = np.full(len(panel), "not_weekend", dtype=object)
+    weekend_rows = weekend
+    status[weekend_rows] = "observable_zero"
+    status[weekend_rows & ~in_observation_history] = (
+        "outside_observation_history"
+    )
+    status[
+        weekend_rows
+        & in_observation_history
+        & ~available
+    ] = "unavailable_source"
+    status[
+        weekend_rows
+        & in_observation_history
+        & available
+        & finite
+        & (values > 0)
+    ] = "observable_positive"
+    status[
+        weekend_rows
+        & in_observation_history
+        & available
+        & finite
+        & (values == 0)
+    ] = "observable_zero"
+    status[
+        weekend_rows
+        & in_observation_history
+        & available
+        & ~finite
+    ] = "invalid_value"
+    return status
+
+
 # ============================================================================
 # FEATURE APPLICABILITY
 # ============================================================================
@@ -643,6 +815,13 @@ def feature_applicability_masks(
         Occurrence:
             Observed active user-days only, including genuine source-zero days.
             Train fitting and Validation/Test scoring use this same domain.
+
+        Weekend counts:
+            Occurrence uses all eligible observable weekend user-days,
+            including explicit inactive zero rows, subject to required source
+            availability and observation history. Unavailable sources and
+            days outside observation history are excluded, never treated as
+            zero. Magnitude still requires positive observed activity.
 
         Magnitude:
             Positive eligible active-day values only.
@@ -737,6 +916,29 @@ def feature_applicability_masks(
     # --------------------------------------------------------
 
     if is_count_feature(feature):
+
+        if feature in WEEKEND_OCCURRENCE_FEATURES:
+            status = weekend_occurrence_status(
+                panel,
+                feature,
+                values,
+            )
+            eligible = (
+                (status == "observable_positive")
+                | (status == "observable_zero")
+            )
+            occurrence = eligible & finite
+            observed_weekend = _support_boolean_mask(
+                panel["has_observed_events"],
+                "has_observed_events",
+            )
+            magnitude = (
+                eligible
+                & finite
+                & observed_weekend
+                & (values > 0)
+            )
+            return occurrence, magnitude
 
         parent = feature_parent_source(feature)
 
@@ -964,6 +1166,19 @@ def load_panel(
     }
 
     support_columns.update(ratio_components)
+
+    weekend_sources = {
+        source
+        for feature in features
+        if feature in WEEKEND_OCCURRENCE_FEATURES
+        for source in _weekend_required_sources(feature)
+    }
+    if weekend_sources:
+        support_columns.add("has_prior_active_history")
+        support_columns.update(
+            f"{source}_source_available"
+            for source in weekend_sources
+        )
 
     missing_support = support_columns - header
 
@@ -3226,8 +3441,19 @@ def run(
         "occurrence_policy": {
 
             "count_occurrence_domain": (
-                "Observed active user-days only; identical eligibility mask "
-                "is used for Train fitting and Validation/Test scoring"
+                "Observed active user-days only for non-weekend counts; "
+                "identical eligibility mask is used for Train fitting and "
+                "Validation/Test scoring"
+            ),
+
+            "weekend_occurrence_domain": (
+                "All eligible observable weekend user-days, including "
+                "explicit inactive zero rows, for weekend_event_count and the "
+                "five source-specific weekend counts. Required source "
+                "availability must be present; unavailable sources and rows "
+                "outside observation history are excluded, never treated as "
+                "zero or inferred from absence. Weekend magnitude remains "
+                "positive observed activity only."
             ),
 
             "count_magnitude_domain": (
