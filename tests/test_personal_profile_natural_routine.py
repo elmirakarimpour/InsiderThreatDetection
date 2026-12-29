@@ -18,11 +18,11 @@ from insider_threat_detection.training import personal_profile as pp
 
 
 FEATURES = [
-    "weekday_off_hours_event_count",
-    "weekday_before_work_hours_event_count",
-    "weekday_after_work_hours_event_count",
+    "logon_event_count",
+    "logon_active_hours_count",
+    "logon_weekend_event_count",
     "weekend_event_count",
-    "hour_23_count",
+    "email_event_count",
 ]
 
 
@@ -36,11 +36,11 @@ def build_train_panel() -> pd.DataFrame:
 
             if user == "night_routine":
                 values = {
-                    "weekday_off_hours_event_count": 10 if weekday else 0,
-                    "weekday_before_work_hours_event_count": 2 if weekday else 0,
-                    "weekday_after_work_hours_event_count": 8 if weekday else 0,
+                    "logon_event_count": 10 if weekday else 0,
+                    "logon_active_hours_count": 8 if weekday else 0,
+                    "logon_weekend_event_count": 0 if weekday else 6,
                     "weekend_event_count": 0 if weekday else 6,
-                    "hour_23_count": 4,
+                    "email_event_count": 4 if weekday else 0,
                 }
             else:
                 values = {feature: 0 for feature in FEATURES}
@@ -93,10 +93,10 @@ def test_habitual_night_and_weekend_work_is_personalized():
     )
 
     cases = [
-        ("weekday_off_hours_event_count", "2020-03-02", 10),
-        ("weekday_before_work_hours_event_count", "2020-03-02", 2),
-        ("weekday_after_work_hours_event_count", "2020-03-02", 8),
-        ("hour_23_count", "2020-03-02", 4),
+        ("logon_event_count", "2020-03-02", 10),
+        ("logon_active_hours_count", "2020-03-02", 8),
+        ("email_event_count", "2020-03-02", 4),
+        ("logon_weekend_event_count", "2020-03-08", 6),
         ("weekend_event_count", "2020-03-08", 6),
     ]
 
@@ -137,9 +137,9 @@ def test_weekday_and_weekend_applicability_masks():
         "has_observed_events": [True, True, True],
     })
 
-    weekday_occ, weekday_mag = pp.feature_applicability_masks(
+    everyday_occ, everyday_mag = pp.feature_applicability_masks(
         panel,
-        "weekday_off_hours_event_count",
+        "logon_event_count",
         values=np.ones(len(panel), dtype=float),
     )
 
@@ -150,11 +150,11 @@ def test_weekday_and_weekend_applicability_masks():
     )
 
     np.testing.assert_array_equal(
-        weekday_occ, [True, False, False]
+        everyday_occ, [True, True, True]
     )
 
     np.testing.assert_array_equal(
-        weekday_mag, [True, False, False]
+        everyday_mag, [True, True, True]
     )
 
     np.testing.assert_array_equal(

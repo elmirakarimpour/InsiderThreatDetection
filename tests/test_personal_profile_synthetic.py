@@ -27,21 +27,21 @@ from insider_threat_detection.training import personal_profile as pp
 USERS = ["NIGHT_USER", "DAY_USER", "COLD_DEVICE_USER"]
 
 FEATURES = [
-    "weekday_off_hours_event_count",
-    "weekend_event_count",
-    "hour_09_count",
-    "hour_21_count",
-    "first_event_hour",
     "logon_event_count",
-    "logon_weekday_off_hours_count",
+    "weekend_event_count",
+    "hour_bin_08_11_share",
+    "hour_bin_20_23_share",
+    "first_event_hour_sin",
+    "logon_weekend_event_count",
     "device_event_count",
     "device_unique_pc_count",
     "file_event_count",
     "file_open_count",
-    "http_request_count",
+    "http_event_count",
     "http_unique_host_count",
+    "http_top_host_share",
     "email_event_count",
-    "email_attachment_ratio",
+    "email_send_count",
 ]
 
 DEVICE_FEATURES = [
@@ -49,10 +49,10 @@ DEVICE_FEATURES = [
     "device_unique_pc_count",
 ]
 
-WEEKDAY_FEATURE = "weekday_off_hours_event_count"
+COUNT_FEATURE = "logon_event_count"
 WEEKEND_FEATURE = "weekend_event_count"
-NIGHT_FEATURE = "hour_21_count"
-RATIO_FEATURE = "email_attachment_ratio"
+NIGHT_FEATURE = "hour_bin_20_23_share"
+RATIO_FEATURE = "http_top_host_share"
 CHILD_DEVICE_FEATURE = "device_unique_pc_count"
 
 PROFILE_REQUIRED_COLUMNS = {
@@ -129,8 +129,8 @@ def create_synthetic_train() -> pd.DataFrame:
             for feature in FEATURES:
                 row[feature] = 0.0
 
-            row["email_attachment_ratio"] = -1.0
-            row["first_event_hour"] = 0.0
+            row["http_top_host_share"] = -1.0
+            row["first_event_hour_sin"] = 0.0
 
             if observed:
 
@@ -140,28 +140,23 @@ def create_synthetic_train() -> pd.DataFrame:
 
                 if user_id == "NIGHT_USER":
 
-                    row["weekday_off_hours_event_count"] = (
-                        2.0 if weekday and i % 6 != 0 else 0.0
-                    )
-
                     row["weekend_event_count"] = (
                         2.0 if weekend else 0.0
                     )
 
-                    row["hour_21_count"] = (
-                        2.0 if i % 5 != 0 else 0.0
+                    row["hour_bin_20_23_share"] = 0.20
+                    row["hour_bin_08_11_share"] = 0.00
+                    row["first_event_hour_sin"] = np.sin(
+                        2.0 * np.pi * 21.0 / 24.0
                     )
-
-                    row["hour_09_count"] = 0.0
-                    row["first_event_hour"] = 21.0
 
                     row["logon_event_count"] = (
                         1.0 if i % 3 != 0 else 0.0
                     )
 
-                    row["logon_weekday_off_hours_count"] = (
+                    row["logon_weekend_event_count"] = (
                         1.0
-                        if weekday and row["logon_event_count"] > 0
+                        if weekend and row["logon_event_count"] > 0
                         else 0.0
                     )
 
@@ -181,20 +176,24 @@ def create_synthetic_train() -> pd.DataFrame:
                         1.0 if row["file_event_count"] > 0 else 0.0
                     )
 
-                    row["http_request_count"] = (
+                    row["http_event_count"] = (
                         2.0 if i % 3 != 0 else 0.0
                     )
 
                     row["http_unique_host_count"] = (
-                        1.0 if row["http_request_count"] > 0 else 0.0
+                        1.0 if row["http_event_count"] > 0 else 0.0
+                    )
+
+                    row["http_top_host_share"] = (
+                        0.25 if row["http_event_count"] > 0 else -1.0
                     )
 
                     row["email_event_count"] = (
                         1.0 if i % 2 == 0 else 0.0
                     )
 
-                    row["email_attachment_ratio"] = (
-                        0.25 if row["email_event_count"] > 0 else -1.0
+                    row["email_send_count"] = (
+                        1.0 if row["email_event_count"] > 0 else 0.0
                     )
 
                 # --------------------------------------------
@@ -203,31 +202,23 @@ def create_synthetic_train() -> pd.DataFrame:
 
                 elif user_id == "DAY_USER":
 
-                    row["weekday_off_hours_event_count"] = (
-                        1.0 if weekday and i % 5 == 0 else 0.0
-                    )
-
                     row["weekend_event_count"] = (
                         1.0 if weekend and i % 4 == 0 else 0.0
                     )
 
-                    row["hour_21_count"] = (
-                        5.0 if i % 5 == 0 else 0.0
+                    row["hour_bin_20_23_share"] = 0.80
+                    row["hour_bin_08_11_share"] = 0.40
+                    row["first_event_hour_sin"] = np.sin(
+                        2.0 * np.pi * 9.0 / 24.0
                     )
-
-                    row["hour_09_count"] = (
-                        3.0 if i % 2 == 0 else 0.0
-                    )
-
-                    row["first_event_hour"] = 9.0
 
                     row["logon_event_count"] = (
                         1.0 if i % 3 == 0 else 0.0
                     )
 
-                    row["logon_weekday_off_hours_count"] = (
+                    row["logon_weekend_event_count"] = (
                         1.0
-                        if weekday
+                        if weekend
                         and row["logon_event_count"] > 0
                         and i % 2 == 0
                         else 0.0
@@ -249,20 +240,24 @@ def create_synthetic_train() -> pd.DataFrame:
                         1.0 if row["file_event_count"] > 0 else 0.0
                     )
 
-                    row["http_request_count"] = (
+                    row["http_event_count"] = (
                         1.0 if i % 4 == 0 else 0.0
                     )
 
                     row["http_unique_host_count"] = (
-                        1.0 if row["http_request_count"] > 0 else 0.0
+                        1.0 if row["http_event_count"] > 0 else 0.0
+                    )
+
+                    row["http_top_host_share"] = (
+                        0.80 if row["http_event_count"] > 0 else -1.0
                     )
 
                     row["email_event_count"] = (
                         1.0 if i % 5 == 0 else 0.0
                     )
 
-                    row["email_attachment_ratio"] = (
-                        0.80 if row["email_event_count"] > 0 else -1.0
+                    row["email_send_count"] = (
+                        1.0 if row["email_event_count"] > 0 else 0.0
                     )
 
                 # --------------------------------------------
@@ -271,29 +266,21 @@ def create_synthetic_train() -> pd.DataFrame:
 
                 else:
 
-                    row["weekday_off_hours_event_count"] = (
-                        1.0 if weekday and i % 4 == 0 else 0.0
-                    )
-
                     row["weekend_event_count"] = (
                         1.0 if weekend and i % 3 == 0 else 0.0
                     )
 
-                    row["hour_21_count"] = 0.0
-
-                    row["hour_09_count"] = (
-                        1.0 if i % 2 == 0 else 0.0
+                    row["hour_bin_20_23_share"] = 0.50
+                    row["hour_bin_08_11_share"] = 0.32
+                    row["first_event_hour_sin"] = np.sin(
+                        2.0 * np.pi * 11.0 / 24.0
                     )
-
-                    row["first_event_hour"] = 11.0
 
                     row["logon_event_count"] = (
                         1.0 if i % 4 == 0 else 0.0
                     )
 
-                    row["logon_weekday_off_hours_count"] = (
-                        0.0
-                    )
+                    row["logon_weekend_event_count"] = 0.0
 
                     # No Device history in Train.
                     row["device_event_count"] = 0.0
@@ -307,20 +294,24 @@ def create_synthetic_train() -> pd.DataFrame:
                         1.0 if row["file_event_count"] > 0 else 0.0
                     )
 
-                    row["http_request_count"] = (
+                    row["http_event_count"] = (
                         1.0 if i % 3 == 0 else 0.0
                     )
 
                     row["http_unique_host_count"] = (
-                        1.0 if row["http_request_count"] > 0 else 0.0
+                        1.0 if row["http_event_count"] > 0 else 0.0
+                    )
+
+                    row["http_top_host_share"] = (
+                        0.50 if row["http_event_count"] > 0 else -1.0
                     )
 
                     row["email_event_count"] = (
                         1.0 if i % 4 == 0 else 0.0
                     )
 
-                    row["email_attachment_ratio"] = (
-                        0.50 if row["email_event_count"] > 0 else -1.0
+                    row["email_send_count"] = (
+                        1.0 if row["email_event_count"] > 0 else 0.0
                     )
 
             rows.append(row)
@@ -406,13 +397,13 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         night = get_profile(
             self.profiles,
             "NIGHT_USER",
-            WEEKDAY_FEATURE,
+            COUNT_FEATURE,
         )
 
         day = get_profile(
             self.profiles,
             "DAY_USER",
-            WEEKDAY_FEATURE,
+            COUNT_FEATURE,
         )
 
         self.assertGreater(
@@ -482,7 +473,7 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         )
 
     # --------------------------------------------------------
-    # TEST 5: FIRST EVENT HOUR
+    # TEST 5: FIRST EVENT HOUR CYCLIC ENCODING
     # --------------------------------------------------------
 
     def test_05_first_event_hour_is_user_specific(self):
@@ -490,23 +481,25 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         night = get_profile(
             self.profiles,
             "NIGHT_USER",
-            "first_event_hour",
+            "first_event_hour_sin",
         )
 
         day = get_profile(
             self.profiles,
             "DAY_USER",
-            "first_event_hour",
+            "first_event_hour_sin",
         )
 
-        self.assertEqual(
+        self.assertAlmostEqual(
             float(night["personal_median"]),
-            21.0,
+            float(np.sin(2.0 * np.pi * 21.0 / 24.0)),
+            places=12,
         )
 
-        self.assertEqual(
+        self.assertAlmostEqual(
             float(day["personal_median"]),
-            9.0,
+            float(np.sin(2.0 * np.pi * 9.0 / 24.0)),
+            places=12,
         )
 
     # --------------------------------------------------------
@@ -515,7 +508,7 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
 
     def test_06_same_activity_has_user_specific_surprise(self):
 
-        feature = WEEKDAY_FEATURE
+        feature = COUNT_FEATURE
 
         profiles = pp.build_personal_profiles(
             self.train,
@@ -538,7 +531,7 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
             [feature],
         )
 
-        column = "occurrence_hourly_pattern"
+        column = "occurrence_logon"
 
         self.assertIn(column, scores.columns)
 
@@ -572,12 +565,8 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         occurrence_mask, magnitude_mask = (
             pp.feature_applicability_masks(
                 self.train,
-                WEEKDAY_FEATURE,
+                COUNT_FEATURE,
             )
-        )
-
-        weekdays = (
-                self.train["date"].dt.dayofweek.to_numpy() < 5
         )
 
         observed = (
@@ -586,12 +575,12 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         )
 
         values = self.train[
-            WEEKDAY_FEATURE
+            COUNT_FEATURE
         ].to_numpy(dtype=np.float64)
 
         # Occurrence eligibility requires an observed user-day; genuine
         # observed active-day zeros remain eligible.
-        expected_occurrence = weekdays & observed
+        expected_occurrence = observed
 
         np.testing.assert_array_equal(
             occurrence_mask,
@@ -600,10 +589,9 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
 
         # Magnitude is evaluated only for positive observed activity.
         expected_magnitude = (
-                weekdays
-                & observed
-                & np.isfinite(values)
-                & (values > 0)
+            observed
+            & np.isfinite(values)
+            & (values > 0)
         )
 
         np.testing.assert_array_equal(
@@ -678,7 +666,7 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
         ].to_numpy(dtype=bool)
 
         denominator_positive = (
-            self.train["email_event_count"].to_numpy(dtype=float) > 0
+            self.train["http_unique_host_count"].to_numpy(dtype=float) > 0
         )
 
         ratios = self.train[
@@ -914,6 +902,349 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
                 evidence.any(),
                 msg=f"No scoring evidence was produced for {group}.",
             )
+
+
+# ============================================================
+# FEATURE-DOMAIN REGRESSION TESTS
+# ============================================================
+
+class TestPersonalProfileFeatureDomains(unittest.TestCase):
+
+    CYCLIC_FEATURES = (
+        "first_event_hour_sin",
+        "first_event_hour_cos",
+        "last_event_hour_sin",
+        "last_event_hour_cos",
+        "event_hour_sin_mean",
+        "event_hour_cos_mean",
+        "logon_first_hour_sin",
+        "logon_first_hour_cos",
+        "logon_last_hour_sin",
+        "logon_last_hour_cos",
+        "device_first_hour_sin",
+        "device_first_hour_cos",
+        "device_last_hour_sin",
+        "device_last_hour_cos",
+        "file_first_hour_sin",
+        "file_first_hour_cos",
+        "file_last_hour_sin",
+        "file_last_hour_cos",
+        "email_first_hour_sin",
+        "email_first_hour_cos",
+        "email_last_hour_sin",
+        "email_last_hour_cos",
+        "http_first_hour_sin",
+        "http_first_hour_cos",
+        "http_last_hour_sin",
+        "http_last_hour_cos",
+    )
+
+    @staticmethod
+    def _cyclic_quantiles():
+        return (-0.5, -0.25, 0.0, 0.25, 0.5)
+
+    def test_cyclic_features_accept_negative_and_positive_values(self):
+        values = np.array([-0.75, -0.25, 0.0, 0.25, 0.75], dtype=float)
+        q05, q25, median, q75, q95 = self._cyclic_quantiles()
+
+        for feature in self.CYCLIC_FEATURES:
+            self.assertTrue(pp.is_cyclic_feature(feature), feature)
+            self.assertEqual(pp.feature_domain(feature), "cyclic", feature)
+
+            scores = pp.calculate_magnitude_deviation(
+                values,
+                np.full(len(values), q05),
+                np.full(len(values), q25),
+                np.full(len(values), median),
+                np.full(len(values), q75),
+                np.full(len(values), q95),
+                feature,
+            )
+
+            self.assertTrue(np.isfinite(scores).all(), feature)
+            self.assertTrue((scores >= 0.0).all(), feature)
+            self.assertTrue(
+                (scores <= pp.MAGNITUDE_SCORE_CAP).all(),
+                feature,
+            )
+            self.assertGreater(scores[0], scores[1], feature)
+            self.assertAlmostEqual(scores[0], scores[4], places=12)
+            self.assertEqual(scores[2], 0.0, feature)
+
+    def test_cyclic_profiles_and_validation_scoring_accept_both_signs(self):
+        values = np.array([-0.75, -0.25, 0.0, 0.25, 0.75], dtype=float)
+        panel = pd.DataFrame({
+            "user_id": ["u1"] * len(values),
+            "date": pd.date_range("2024-01-01", periods=len(values)),
+            "has_observed_events": [True] * len(values),
+        })
+        for feature in self.CYCLIC_FEATURES:
+            panel[feature] = values
+
+        features = list(self.CYCLIC_FEATURES)
+        profiles = pp.build_personal_profiles(panel, features)
+        self.assertTrue(
+            (profiles["feature_kind"] == "cyclic").all()
+        )
+        self.assertTrue(
+            (profiles["personal_magnitude_days"] == len(values)).all()
+        )
+
+        scored = pp.calculate_daily_scores(panel, profiles, features)
+        self.assertTrue(np.isfinite(scored["magnitude_raw"]).all())
+        for feature in features:
+            scores = scored[f"feature_magnitude__{feature}"].to_numpy(
+                dtype=float
+            )
+            self.assertTrue(np.isfinite(scores).all(), feature)
+
+    def test_cyclic_degenerate_profile_scale_remains_finite(self):
+        values = np.array([-0.5, 0.0, 0.5], dtype=float)
+        quantiles = np.zeros(len(values), dtype=float)
+        for feature in (
+            "first_event_hour_sin",
+            "first_event_hour_cos",
+            "event_hour_sin_mean",
+            "event_hour_cos_mean",
+        ):
+            scores = pp.calculate_magnitude_deviation(
+                values,
+                quantiles,
+                quantiles,
+                quantiles,
+                quantiles,
+                quantiles,
+                feature,
+            )
+            self.assertTrue(np.isfinite(scores).all(), feature)
+            self.assertTrue((scores >= 0.0).all(), feature)
+            self.assertTrue(
+                (scores <= pp.MAGNITUDE_SCORE_CAP).all(),
+                feature,
+            )
+
+    def test_signed_features_use_original_domain(self):
+        features = [
+            "logon_event_count_deviation",
+            "device_event_count_deviation",
+            "file_event_count_deviation",
+            "email_event_count_deviation",
+            "http_event_count_deviation",
+            "total_event_count_deviation",
+        ]
+        values = np.array([-4.0, -1.0, 0.0, 1.0, 4.0], dtype=float)
+        panel = pd.DataFrame({
+            "user_id": ["u1"] * len(values),
+            "date": pd.date_range("2024-01-01", periods=len(values)),
+            "has_observed_events": [True] * len(values),
+        })
+        for feature in features:
+            panel[feature] = values
+            self.assertTrue(pp.is_signed_feature(feature), feature)
+            self.assertEqual(pp.feature_domain(feature), "signed", feature)
+
+        profiles = pp.build_personal_profiles(panel, features)
+        self.assertTrue((profiles["feature_kind"] == "signed").all())
+        scored = pp.calculate_daily_scores(panel, profiles, features)
+        self.assertTrue(np.isfinite(scored["magnitude_raw"]).all())
+        for feature in features:
+            scores = scored[f"feature_magnitude__{feature}"].to_numpy(
+                dtype=float
+            )
+            self.assertTrue(np.isfinite(scores).all(), feature)
+            self.assertEqual(scores[2], 0.0, feature)
+            self.assertAlmostEqual(scores[0], scores[4], places=12)
+
+    def test_non_negative_count_features_keep_log_and_discrete_step(self):
+        values = np.array([1.0, 2.0, 4.0], dtype=float)
+        quantiles = np.ones(len(values), dtype=float)
+        scores = pp.calculate_magnitude_deviation(
+            values,
+            quantiles,
+            quantiles,
+            quantiles,
+            quantiles,
+            quantiles,
+            "logon_event_count",
+        )
+
+        one_step = np.log1p(2.0) - np.log1p(1.0)
+        expected = np.array([
+            0.0,
+            1.0,
+            (np.log1p(4.0) - np.log1p(1.0)) / one_step,
+        ])
+        np.testing.assert_allclose(scores, expected, rtol=0, atol=1e-12)
+
+    def test_non_negative_continuous_and_ratio_domains(self):
+        self.assertEqual(
+            pp.feature_domain("source_activity_entropy"),
+            "continuous",
+        )
+        self.assertTrue(pp.is_ratio_feature("hour_bin_08_11_share"))
+        self.assertTrue(pp.is_ratio_feature("http_top_host_share"))
+
+    def test_negative_values_in_non_negative_features_are_rejected(self):
+        negative = np.array([-1.0], dtype=float)
+        zero = np.zeros(1, dtype=float)
+        for feature in (
+            "logon_event_count",
+            "event_hour_concentration",
+            "hour_bin_08_11_share",
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "Negative value in non-negative feature",
+            ):
+                pp.calculate_magnitude_deviation(
+                    negative,
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                    feature,
+                )
+
+        panel = pd.DataFrame({
+            "user_id": ["u1"],
+            "date": pd.to_datetime(["2024-01-01"]),
+            "has_observed_events": [True],
+            "logon_event_count": [-1.0],
+        })
+        with self.assertRaisesRegex(
+            ValueError,
+            "Negative value in non-negative feature logon_event_count",
+        ):
+            pp.build_personal_profiles(panel, ["logon_event_count"])
+
+    def test_valid_magnitude_scores_are_finite_and_bounded(self):
+        values = np.array([-0.8, -0.2, 0.0, 0.2, 0.8], dtype=float)
+        for feature in (
+            "first_event_hour_sin",
+            "first_event_hour_cos",
+            "event_hour_sin_mean",
+            "event_hour_cos_mean",
+            "logon_event_count_deviation",
+            "logon_event_count",
+            "event_hour_concentration",
+        ):
+            nonnegative = feature in {
+                "logon_event_count",
+                "event_hour_concentration",
+            }
+            test_values = np.abs(values) if nonnegative else values
+            quantiles = np.quantile(
+                test_values,
+                [0.05, 0.25, 0.50, 0.75, 0.95],
+            )
+            scores = pp.calculate_magnitude_deviation(
+                test_values,
+                *[np.full(len(test_values), q) for q in quantiles],
+                feature,
+            )
+            self.assertTrue(np.isfinite(scores).all(), feature)
+            self.assertTrue((scores >= 0.0).all(), feature)
+            self.assertTrue(
+                (scores <= pp.MAGNITUDE_SCORE_CAP).all(),
+                feature,
+            )
+
+    def test_canonical_schema_and_registries_align_with_layer1(self):
+        pp.validate_registry_consistency()
+
+        manifest = pp.load_feature_manifest()
+        self.assertEqual(len(manifest), 115)
+        self.assertEqual(tuple(manifest), pp.CANONICAL_RETAINED_FEATURES)
+        pp.validate_feature_schema(manifest)
+
+        # Obsolete pre-Layer-1 names must not survive in registries.
+        obsolete = {
+            "weekday_off_hours_event_count",
+            "weekday_before_work_hours_event_count",
+            "weekday_after_work_hours_event_count",
+            "weekday_event_count",
+            "weekday_work_hours_event_count",
+            "saturday_event_count",
+            "sunday_event_count",
+            "http_request_count",
+            "unique_host_count",
+            "unique_url_count",
+            "email_attachment_ratio",
+            "logon_logoff_difference",
+            "device_connect_disconnect_difference",
+        }
+        registered = (
+            set(pp.SOURCE_PARENT_FEATURES)
+            | set(pp.SOURCE_TEMPORAL_PARENTS)
+            | set(pp.SOURCE_TEMPORAL_PARENTS.values())
+            | set(pp.OCCURRENCE_REFERENCE_REGISTRY)
+            | set(pp.WEEKEND_OCCURRENCE_FEATURES)
+            | set(pp.SIGNED_FEATURES)
+            | set(pp.CALENDAR_CONTEXT_FEATURES)
+            | set(pp.RATIO_FEATURES)
+        )
+        self.assertFalse(obsolete & registered)
+
+        # HTTP parent corrections are preserved and all parent references
+        # resolve to canonical features or explicit support metadata.
+        self.assertEqual(
+            pp.feature_parent_source("http_top_host_share"),
+            "http_unique_host_count",
+        )
+        self.assertEqual(
+            pp.feature_parent_source("http_host_entropy"),
+            "http_unique_host_count",
+        )
+        self.assertEqual(
+            pp.feature_parent_source("http_unique_host_count"),
+            "http_event_count",
+        )
+        self.assertEqual(
+            pp.feature_parent_source("http_event_count"),
+            "http_event_count",
+        )
+        for feature in manifest:
+            parent = pp.feature_parent_source(feature)
+            if parent is not None:
+                self.assertTrue(
+                    parent in pp.CANONICAL_RETAINED_FEATURES
+                    or parent in pp.SUPPORT_COLUMNS,
+                    (feature, parent),
+                )
+
+    def test_schema_mismatches_fail_loudly(self):
+        with self.assertRaisesRegex(ValueError, "Unknown or obsolete"):
+            pp.validate_feature_schema(["http_request_count"])
+        with self.assertRaisesRegex(ValueError, "Unknown or obsolete"):
+            pp.validate_feature_schema(["weekday_off_hours_event_count"])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            pp.validate_feature_schema(
+                ["logon_event_count", "logon_event_count"]
+            )
+        with self.assertRaisesRegex(ValueError, "Metadata"):
+            pp.validate_feature_schema(["has_observed_events"])
+
+    def test_feature_domains_are_explicit_and_token_bounded(self):
+        domains = [
+            pp.feature_domain(feature)
+            for feature in pp.CANONICAL_RETAINED_FEATURES
+        ]
+        self.assertEqual(domains.count("count"), 64)
+        self.assertEqual(domains.count("continuous"), 9)
+        self.assertEqual(domains.count("ratio"), 7)
+        self.assertEqual(domains.count("signed"), 6)
+        self.assertEqual(domains.count("cyclic"), 26)
+        self.assertEqual(domains.count("calendar"), 3)
+
+        # "concentration" contains the substring "ratio" but is not a ratio.
+        self.assertFalse(pp.is_ratio_feature("event_hour_concentration"))
+        self.assertEqual(
+            pp.feature_domain("event_hour_concentration"),
+            "continuous",
+        )
+        self.assertTrue(pp.is_ratio_feature("http_top_host_share"))
+        self.assertTrue(pp.is_ratio_feature("hour_bin_08_11_share"))
 
 
 # ============================================================

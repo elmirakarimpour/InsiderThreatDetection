@@ -11,10 +11,31 @@ import pandas as pd
 
 try:
     from ..data.feature_engineering import (
+        DAILY_METADATA_COLUMNS as _CANONICAL_METADATA_COLUMNS,
+        daily_feature_columns,
         UNDEFINED_RATIO_DEFINITIONS,
         apply_undefined_ratio_sentinels,
     )
 except ImportError:
+    _CANONICAL_METADATA_COLUMNS = (
+        "user_id",
+        "date",
+        "has_observed_events",
+        "has_logon_events",
+        "has_device_events",
+        "has_file_events",
+        "has_email_events",
+        "has_http_events",
+        "logon_source_available",
+        "device_source_available",
+        "file_source_available",
+        "email_source_available",
+        "http_source_available",
+        "prior_active_days",
+        "has_prior_active_history",
+        "has_sufficient_personal_history",
+    )
+    daily_feature_columns = None
     UNDEFINED_RATIO_DEFINITIONS = {}
     apply_undefined_ratio_sentinels = None
 
@@ -137,11 +158,26 @@ FEATURE_GROUPS = (
 )
 
 
-METADATA_COLUMNS = {
-    "user_id",
-    "date",
-    "has_observed_events",
-}
+METADATA_COLUMNS = set(_CANONICAL_METADATA_COLUMNS)
+
+
+CANONICAL_DROPPED_FEATURES = ("file_other_count",)
+
+CANONICAL_RETAINED_FEATURES = (
+    tuple(
+        feature
+        for feature in daily_feature_columns()
+        if feature not in CANONICAL_DROPPED_FEATURES
+    )
+    if daily_feature_columns is not None
+    else ()
+)
+
+# These columns are present in canonical Layer 1 panels but are not model
+# features. They are valid support columns for applicability and profile
+# witnesses (for example, a parent feature may be a canonical feature while
+# source availability is read from metadata).
+SUPPORT_COLUMNS = frozenset(METADATA_COLUMNS)
 
 
 # ============================================================================
@@ -152,64 +188,57 @@ SOURCE_PARENT_FEATURES = {
     "logon_event_count",
     "device_event_count",
     "file_event_count",
-    "http_request_count",
+    "http_event_count",
     "email_event_count",
 }
 
 
 SOURCE_TEMPORAL_PARENTS = {
-    "logon_weekday_off_hours_count": "logon_event_count",
-    "device_weekday_off_hours_count": "device_event_count",
-    "file_weekday_off_hours_count": "file_event_count",
-    "http_weekday_off_hours_count": "http_request_count",
-    "email_weekday_off_hours_count": "email_event_count",
-
     "logon_weekend_event_count": "logon_event_count",
     "device_weekend_event_count": "device_event_count",
     "file_weekend_event_count": "file_event_count",
-    "http_weekend_event_count": "http_request_count",
+    "http_weekend_event_count": "http_event_count",
     "email_weekend_event_count": "email_event_count",
 }
 
 
+WEEKEND_OCCURRENCE_FEATURES = frozenset({
+    "weekend_event_count",
+    *SOURCE_TEMPORAL_PARENTS,
+})
+
+
 OCCURRENCE_REFERENCE_REGISTRY = {
-    "weekday_event_count": "weekday",
-    "weekend_event_count": "weekend",
-    "saturday_event_count": "saturday",
-    "sunday_event_count": "sunday",
-
-    "weekday_off_hours_event_count": "weekday",
-    "weekday_before_work_hours_event_count": "weekday",
-    "weekday_after_work_hours_event_count": "weekday",
-    "weekday_work_hours_event_count": "weekday",
-
-    **{
-        name: "weekday"
-        for name in SOURCE_TEMPORAL_PARENTS
-        if name.endswith("_weekday_off_hours_count")
-    },
-
-    **{
-        name: "weekend"
-        for name in SOURCE_TEMPORAL_PARENTS
-        if name.endswith("_weekend_event_count")
-    },
+    feature: "weekend"
+    for feature in WEEKEND_OCCURRENCE_FEATURES
 }
 
 
 SIGNED_FEATURES = {
-    "logon_logoff_difference",
-    "device_connect_disconnect_difference",
+    "logon_event_count_deviation",
+    "device_event_count_deviation",
+    "file_event_count_deviation",
+    "email_event_count_deviation",
+    "http_event_count_deviation",
+    "total_event_count_deviation",
 }
 
 
 CALENDAR_CONTEXT_FEATURES = {
-    "day_of_week",
     "is_weekend",
     "day_of_week_sin",
     "day_of_week_cos",
-    "dayofweek_sin",
-    "dayofweek_cos",
+}
+
+
+RATIO_FEATURES = {
+    "hour_bin_00_03_share",
+    "hour_bin_04_07_share",
+    "hour_bin_08_11_share",
+    "hour_bin_12_15_share",
+    "hour_bin_16_19_share",
+    "hour_bin_20_23_share",
+    "http_top_host_share",
 }
 
 
@@ -219,26 +248,36 @@ CALENDAR_CONTEXT_FEATURES = {
 
 def is_ratio_feature(feature: str) -> bool:
     name = feature.strip().lower()
+    tokens = set(name.split("_"))
 
+    # Use explicit registry plus token-bounded suffixes. Substring matching
+    # would misclassify event_hour_concentration as a ratio.
     return (
-        "ratio" in name
+        name in RATIO_FEATURES
+        or "ratio" in tokens
         or name.endswith("_share")
     )
 
 
 def is_calendar_feature(feature: str) -> bool:
     name = feature.strip().lower()
+    return name in CALENDAR_CONTEXT_FEATURES
 
+
+def is_signed_feature(feature: str) -> bool:
+    name = feature.strip().lower()
     return (
-        name in CALENDAR_CONTEXT_FEATURES
-        or name.startswith("calendar_")
-        or name in {
-            "week_sin",
-            "week_cos",
-            "weekday_sin",
-            "weekday_cos",
-        }
+        name in SIGNED_FEATURES
+        or name.endswith("_deviation")
     )
+
+
+def is_cyclic_feature(feature: str) -> bool:
+    name = feature.strip().lower()
+    if is_calendar_feature(name):
+        return False
+    tokens = set(name.split("_"))
+    return "sin" in tokens or "cos" in tokens
 
 
 def is_count_feature(feature: str) -> bool:
@@ -250,24 +289,155 @@ def is_count_feature(feature: str) -> bool:
     if is_calendar_feature(name):
         return False
 
-    if name in SIGNED_FEATURES:
-        return False
-
-    if name in {
-        "first_event_hour",
-        "last_event_hour",
-    }:
+    if is_signed_feature(name) or is_cyclic_feature(name):
         return False
 
     return (
         name.endswith("_count")
         or name in {
             "total_event_count",
-            "unique_pc_count",
             "active_hours_count",
             "active_source_count",
         }
     )
+
+
+def feature_domain(feature: str) -> str:
+    """Return the mathematical domain used for profile magnitude scoring."""
+    name = feature.strip().lower()
+    if is_calendar_feature(name):
+        return "calendar"
+    if is_ratio_feature(name):
+        return "ratio"
+    if is_signed_feature(name):
+        return "signed"
+    if is_cyclic_feature(name):
+        return "cyclic"
+    if is_count_feature(name):
+        return "count"
+    return "continuous"
+
+
+def validate_feature_domain_values(
+    feature: str,
+    values: np.ndarray,
+) -> None:
+    """Reject negative observations outside signed/cyclic domains.
+
+    Ratio features use -1.0 as an explicit undefined-value sentinel, so only
+    finite negatives other than that sentinel are invalid for ratios.
+    """
+    domain = feature_domain(feature)
+    if domain not in {"ratio", "count", "continuous"}:
+        return
+    array = np.asarray(values, dtype=float)
+    finite = array[np.isfinite(array)]
+    if domain == "ratio":
+        invalid = finite[(finite < 0) & (finite != RATIO_SENTINEL)]
+    else:
+        invalid = finite[finite < 0]
+    if invalid.size:
+        raise ValueError(
+            f"Negative value in non-negative feature {feature}."
+        )
+
+
+def validate_feature_schema(
+    features: list[str] | tuple[str, ...],
+) -> None:
+    """Reject feature names outside the canonical Layer 1 schema."""
+    if not CANONICAL_RETAINED_FEATURES:
+        raise RuntimeError(
+            "Canonical Layer 1 feature schema could not be loaded."
+        )
+
+    names = [str(feature) for feature in features]
+    if not names:
+        raise ValueError("At least one feature is required.")
+
+    duplicates = sorted(
+        {name for name in names if names.count(name) > 1}
+    )
+    if duplicates:
+        raise ValueError(f"Duplicate feature names: {duplicates}")
+
+    metadata = sorted(set(names) & METADATA_COLUMNS)
+    if metadata:
+        raise ValueError(
+            f"Metadata columns cannot be model features: {metadata}"
+        )
+
+    unknown = sorted(set(names) - set(CANONICAL_RETAINED_FEATURES))
+    if unknown:
+        raise ValueError(
+            "Unknown or obsolete Layer 1 features: "
+            f"{unknown}"
+        )
+
+
+def validate_registry_consistency() -> None:
+    """Validate every named registry against canonical Layer 1 names."""
+    canonical = set(CANONICAL_RETAINED_FEATURES)
+    if len(canonical) != 115:
+        raise RuntimeError(
+            "Canonical Layer 1 retained feature schema has "
+            f"{len(canonical)} features instead of 115."
+        )
+
+    registry_names = (
+        set(SOURCE_PARENT_FEATURES)
+        | set(SOURCE_TEMPORAL_PARENTS)
+        | set(SOURCE_TEMPORAL_PARENTS.values())
+        | set(OCCURRENCE_REFERENCE_REGISTRY)
+        | set(WEEKEND_OCCURRENCE_FEATURES)
+        | set(SIGNED_FEATURES)
+        | set(CALENDAR_CONTEXT_FEATURES)
+        | set(RATIO_FEATURES)
+    )
+    unknown = sorted(registry_names - canonical)
+    if unknown:
+        raise ValueError(
+            f"Registries reference obsolete or unknown features: {unknown}"
+        )
+
+    if set(OCCURRENCE_REFERENCE_REGISTRY) != set(WEEKEND_OCCURRENCE_FEATURES):
+        raise ValueError(
+            "Occurrence reference registry must cover exactly the "
+            "canonical weekend occurrence features."
+        )
+    if set(OCCURRENCE_REFERENCE_REGISTRY.values()) != {"weekend"}:
+        raise ValueError(
+            "Canonical occurrence reference strata must be weekend."
+        )
+
+    for feature, parent in SOURCE_TEMPORAL_PARENTS.items():
+        if parent not in SOURCE_PARENT_FEATURES:
+            raise ValueError(
+                f"Source temporal parent for {feature} is not a source "
+                f"parent feature: {parent}"
+            )
+
+    for feature in CANONICAL_RETAINED_FEATURES:
+        if feature_domain(feature) not in {
+            "calendar",
+            "ratio",
+            "signed",
+            "cyclic",
+            "count",
+            "continuous",
+        }:
+            raise ValueError(f"Unclassified feature domain: {feature}")
+        if feature_group(feature) not in FEATURE_GROUPS:
+            raise ValueError(f"Unclassified feature group: {feature}")
+        parent = feature_parent_source(feature)
+        if (
+            parent is not None
+            and parent not in canonical
+            and parent not in SUPPORT_COLUMNS
+        ):
+            raise ValueError(
+                f"Feature {feature} references missing parent {parent}."
+            )
 
 
 # ============================================================================
@@ -294,37 +464,12 @@ def feature_group(feature: str) -> str:
     if name in {
         "emails_with_attachments_count",
         "total_attachment_count",
-        "unique_email_recipient_count",
-        "bcc_email_count",
         "multi_recipient_email_count",
-        "unique_external_recipient_count",
     }:
         return "email"
 
-    if name in {
-        "unique_file_count",
-        "unique_file_extension_count",
-        "document_file_count",
-        "pdf_file_count",
-        "image_file_count",
-        "text_file_count",
-        "archive_file_count",
-        "executable_file_count",
-    }:
-        return "file"
-
-    if name in {"unique_host_count", "unique_url_count"}:
-        return "http"
-
     temporal_tokens = (
-        "weekday_",
         "weekend_",
-        "saturday_",
-        "sunday_",
-        "off_hours",
-        "before_work",
-        "after_work",
-        "work_hours",
         "first_event_hour",
         "last_event_hour",
         "active_hours",
@@ -370,7 +515,7 @@ def feature_family(feature: str) -> str:
         if stem.startswith(prefix):
             stem = stem[len(prefix):]
             break
-    for suffix in ("_event_count", "_request_count", "_count", "_ratio", "_share"):
+    for suffix in ("_event_count", "_count", "_ratio", "_share"):
         if stem.endswith(suffix):
             stem = stem[:-len(suffix)]
             break
@@ -386,121 +531,17 @@ def feature_parent_source(feature: str) -> str | None:
 
     name = feature.strip().lower()
 
+    # Canonical Layer 1 parent mappings. HTTP mappings deliberately use the
+    # canonical layer-1 names (http_event_count / http_unique_host_count).
     exact_parents = {
-
-        "weekday_off_hours_event_ratio":
-            "weekday_event_count",
-
-        "weekday_before_work_hours_ratio":
-            "weekday_event_count",
-
-        "weekday_after_work_hours_ratio":
-            "weekday_event_count",
-
-        "weekend_event_ratio":
-            "total_event_count",
-
-        "file_write_to_open_ratio":
-            "file_open_count",
-
-        "file_removable_activity_ratio":
-            "file_event_count",
-
-        "email_send_receive_ratio":
-            "email_receive_count",
-
-        "email_attachment_ratio":
-            "email_event_count",
-
-        "http_unique_host_ratio":
-            "http_request_count",
-
-        "http_top_host_share":
-            "unique_host_count",
-
-        "email_sent_attachment_count":
-            "email_send_count",
-
-        "email_received_attachment_count":
-            "email_receive_count",
-
-        "file_open_from_local_count":
-            "file_open_count",
-
-        "file_open_from_removable_count":
-            "file_open_count",
-
-        "file_write_to_removable_count":
-            "file_write_count",
-
-        "device_file_tree_nonempty_count":
-            "device_event_count",
-
-        "device_unique_drive_count":
-            "device_file_tree_nonempty_count",
-
-        "http_host_entropy":
-            "unique_host_count",
-
-        "logon_count":
-            "logon_event_count",
-
-        "logoff_count":
-            "logon_event_count",
-
-        "logon_logoff_difference":
-            "logon_event_count",
-
-        "device_connect_disconnect_difference":
-            "device_event_count",
-
-        "unique_host_count":
-            "http_request_count",
-
-        "unique_url_count":
-            "http_request_count",
-
-        "unique_file_count":
-            "file_event_count",
-
-        "unique_file_extension_count":
-            "file_event_count",
-
-        "document_file_count":
-            "file_event_count",
-
-        "pdf_file_count":
-            "file_event_count",
-
-        "image_file_count":
-            "file_event_count",
-
-        "text_file_count":
-            "file_event_count",
-
-        "archive_file_count":
-            "file_event_count",
-
-        "executable_file_count":
-            "file_event_count",
-
-        "unique_email_recipient_count":
-            "email_event_count",
-
-        "emails_with_attachments_count":
-            "email_event_count",
-
-        "total_attachment_count":
-            "email_event_count",
-
-        "bcc_email_count":
-            "email_event_count",
-
-        "multi_recipient_email_count":
-            "email_event_count",
-
-        "unique_external_recipient_count":
-            "email_event_count",
+        "http_top_host_share": "http_unique_host_count",
+        "http_host_entropy": "http_unique_host_count",
+        "device_file_tree_nonempty_count": "device_event_count",
+        "device_unique_drive_count": "device_file_tree_nonempty_count",
+        "logon_count": "logon_event_count",
+        "logoff_count": "logon_event_count",
+        "device_connect_count": "device_event_count",
+        "device_disconnect_count": "device_event_count",
     }
 
     if name in exact_parents:
@@ -509,27 +550,26 @@ def feature_parent_source(feature: str) -> str | None:
     global_features = {
         "total_event_count",
         "active_hours_count",
-        "unique_pc_count",
         "active_source_count",
-        "active_hour_ratio",
-
-        "weekday_event_count",
-        "weekday_off_hours_event_count",
-        "weekday_before_work_hours_event_count",
-        "weekday_after_work_hours_event_count",
-        "weekday_work_hours_event_count",
-
+        "source_activity_entropy",
+        "first_event_hour_sin",
+        "first_event_hour_cos",
+        "last_event_hour_sin",
+        "last_event_hour_cos",
+        "event_hour_sin_mean",
+        "event_hour_cos_mean",
+        "event_hour_concentration",
         "weekend_event_count",
-        "saturday_event_count",
-        "sunday_event_count",
-
-        "first_event_hour",
-        "last_event_hour",
-
-        "day_of_week",
+        "hour_bin_00_03_share",
+        "hour_bin_04_07_share",
+        "hour_bin_08_11_share",
+        "hour_bin_12_15_share",
+        "hour_bin_16_19_share",
+        "hour_bin_20_23_share",
+        "is_weekend",
         "day_of_week_sin",
         "day_of_week_cos",
-        "is_weekend",
+        "total_event_count_deviation",
     }
 
     if name in global_features:
@@ -554,7 +594,7 @@ def feature_parent_source(feature: str) -> str | None:
         return "file_event_count"
 
     if name.startswith("http_"):
-        return "http_request_count"
+        return "http_event_count"
 
     if name.startswith("logon_"):
         return "logon_event_count"
@@ -578,17 +618,8 @@ def feature_stratum_mask(
     if stratum is None:
         return np.ones(len(day), dtype=bool)
 
-    if stratum == "weekday":
-        return day < 5
-
     if stratum == "weekend":
         return day >= 5
-
-    if stratum == "saturday":
-        return day == 5
-
-    if stratum == "sunday":
-        return day == 6
 
     raise ValueError(
         f"Unsupported calendar stratum: {stratum}"
@@ -628,6 +659,8 @@ def feature_applicability_masks(
     Ratios:
         Require a valid positive denominator.
     """
+
+    validate_feature_schema([feature])
 
     row_count = len(panel)
 
@@ -856,14 +889,21 @@ def load_feature_manifest() -> list[str]:
 
     features = [str(x) for x in features]
 
-    if len(features) != len(set(features)):
-        raise ValueError(
-            "Duplicate feature names in retained_features."
-        )
+    validate_feature_schema(features)
+    validate_registry_consistency()
 
-    if METADATA_COLUMNS.intersection(features):
+    if tuple(features) != CANONICAL_RETAINED_FEATURES:
+        missing = sorted(
+            set(CANONICAL_RETAINED_FEATURES) - set(features)
+        )
+        unexpected = sorted(
+            set(features) - set(CANONICAL_RETAINED_FEATURES)
+        )
         raise ValueError(
-            "Metadata columns cannot be model features."
+            "Personal Profile manifest does not match canonical Layer 1 "
+            f"retained feature schema (missing={missing}, "
+            f"unexpected={unexpected}, ordered_match="
+            f"{tuple(features) == CANONICAL_RETAINED_FEATURES})."
         )
 
     return features
@@ -875,6 +915,8 @@ def load_panel(
     expected_start: str,
     expected_end: str,
 ) -> pd.DataFrame:
+
+    validate_feature_schema(features)
 
     if not path.is_file():
         raise FileNotFoundError(
@@ -1273,6 +1315,8 @@ def build_personal_profiles(
     exist.
     """
 
+    validate_feature_schema(features)
+
     LOGGER.info(
         "Building personal profiles from Train only."
     )
@@ -1298,6 +1342,8 @@ def build_personal_profiles(
             dtype=float,
             copy=False,
         )
+
+        validate_feature_domain_values(feature, values)
 
         occurrence_mask, magnitude_mask = (
             feature_applicability_masks(
@@ -1390,15 +1436,7 @@ def build_personal_profiles(
             feature
         )
 
-        frame["feature_kind"] = (
-            "count"
-            if is_count_feature(feature)
-            else (
-                "ratio"
-                if is_ratio_feature(feature)
-                else "continuous"
-            )
-        )
+        frame["feature_kind"] = feature_domain(feature)
 
         frame["calendar_context"] = (
             OCCURRENCE_REFERENCE_REGISTRY.get(
@@ -1753,9 +1791,12 @@ def calculate_magnitude_deviation(
 ) -> np.ndarray:
     """Return a bounded, continuous robust deviation from the profile median.
 
-    Counts use a one-count step on the log1p scale as a scale lower bound,
-    preventing a 1->2 change from receiving an extreme score when all Train
-    positives equal one. Scores are nonzero for deviations inside q05..q95.
+    Non-negative count/continuous/ratio features use log1p and a robust scale.
+    Counts also use a one-count step as a scale lower bound, preventing a 1->2
+    change from receiving an extreme score when all Train positives equal one.
+    Signed continuous and cyclic sine/cosine features stay in their original
+    numerical domain; cyclic features use the same robust scale estimator and
+    bounded score cap without an artificial monotonic transform.
     """
     values = np.asarray(values, dtype=float)
     q05, q25, median, q75, q95 = [
@@ -1780,7 +1821,8 @@ def calculate_magnitude_deviation(
         item[valid] for item in (q05, q25, median, q75, q95)
     ]
 
-    if feature in SIGNED_FEATURES:
+    domain = feature_domain(feature)
+    if domain in {"signed", "cyclic"}:
         tx, t05, t25, tmed, t75, t95 = x, q05v, q25v, medv, q75v, q95v
         discrete = False
     else:
@@ -1793,7 +1835,7 @@ def calculate_magnitude_deviation(
         t05, t25, tmed, t75, t95 = [
             np.log1p(item) for item in (q05v, q25v, medv, q75v, q95v)
         ]
-        discrete = is_count_feature(feature)
+        discrete = domain == "count"
 
     iqr_scale = np.maximum(t75 - t25, 0.0) / 1.349
     lower_tail_scale = np.maximum(t25 - t05, 0.0) / 1.645
@@ -1862,6 +1904,8 @@ def calculate_daily_scores(
 
     Profiles are never modified during scoring.
     """
+
+    validate_feature_schema(features)
 
     required_profile_columns = {
         "user_id",
@@ -1972,6 +2016,8 @@ def calculate_daily_scores(
             dtype=float,
             copy=False,
         )
+
+        validate_feature_domain_values(feature, values)
 
         occurrence_mask, magnitude_mask = (
             feature_applicability_masks(
@@ -3236,7 +3282,11 @@ def run(
 
             "magnitude_quantile_shrinkage_strength": MAGNITUDE_PRIOR_STRENGTH,
 
-            "magnitude_method": "continuous robust median deviation with discrete count-step floor",
+            "magnitude_method": (
+                "domain-aware robust median deviation: log1p with discrete "
+                "count-step floor for non-negative features; original-domain "
+                "robust deviation for signed and cyclic features"
+            ),
 
             "feature_aggregation": "within-family mean, then within-group mean, then fixed sqrt-family-count group weights",
 

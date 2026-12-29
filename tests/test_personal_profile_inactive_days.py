@@ -11,7 +11,7 @@ from insider_threat_detection.training.personal_profile import (
 )
 
 
-FEATURES = ["hour_21_count", "active_hour_ratio"]
+FEATURES = ["logon_event_count", "hour_bin_08_11_share"]
 
 
 def _panel() -> pd.DataFrame:
@@ -19,22 +19,22 @@ def _panel() -> pd.DataFrame:
         "user_id": ["u1"] * 7,
         "date": pd.date_range("2024-01-01", periods=7),
         "has_observed_events": [True, True, True, False, True, True, False],
-        "hour_21_count": [2, 0, 1, 0, 0, 3, 0],
-        "active_hour_ratio": [0.2, 0.0, 0.4, 0.0, 0.3, 0.5, 0.0],
+        "logon_event_count": [2, 0, 1, 0, 0, 3, 0],
+        "hour_bin_08_11_share": [0.2, 0.0, 0.4, 0.0, 0.3, 0.5, 0.0],
     })
 
 
 def test_profiles_exclude_inactive_days_but_retain_active_zero_values():
     profiles = build_personal_profiles(_panel(), FEATURES).set_index("feature")
 
-    hour_profile = profiles.loc["hour_21_count"]
+    hour_profile = profiles.loc["logon_event_count"]
     # Five observed days are eligible (the two inactive days are excluded),
     # and the two genuine active-day zeros remain in the occurrence domain.
     assert hour_profile["personal_occurrence_days"] == 5
     assert hour_profile["personal_occurrence_events"] == 3
     assert hour_profile["personal_occurrence_rate"] == 3 / 5
 
-    active_hour_profile = profiles.loc["active_hour_ratio"]
+    active_hour_profile = profiles.loc["hour_bin_08_11_share"]
     # Ratio features are evaluated by magnitude on observed days only.
     assert active_hour_profile["personal_magnitude_days"] == 5
     assert active_hour_profile["personal_occurrence_days"] == 0
