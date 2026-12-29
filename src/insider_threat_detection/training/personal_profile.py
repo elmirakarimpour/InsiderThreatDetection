@@ -2712,6 +2712,12 @@ def empirical_percentile(
     values: np.ndarray,
     reference: np.ndarray,
 ) -> np.ndarray:
+    """Tie-aware empirical mid-rank percentile against a frozen reference.
+
+    For finite value x, return
+    ``(count(reference < x) + 0.5 * count(reference == x)) / reference_count``.
+    Missing/non-finite values remain NaN.
+    """
 
     values = np.asarray(
         values,
@@ -2991,6 +2997,49 @@ def _calibration_group_weights(
     return source_group_weights(selected)
 
 
+def validate_frozen_group_percentile_references(
+    references: dict[str, dict[str, np.ndarray]] | None,
+) -> None:
+    """Require an explicit, non-empty frozen Train reference mapping."""
+    if references is None:
+        raise ValueError(
+            "Explicit frozen Train-derived source-group percentile references "
+            "are required. Build them with "
+            "build_train_group_percentile_references; deriving calibration "
+            "references from Validation or Test is not permitted."
+        )
+    if not isinstance(references, dict):
+        raise ValueError(
+            "Frozen Train-derived group percentile references must be a "
+            "mapping keyed by occurrence and magnitude channels."
+        )
+
+    usable_reference = False
+    for channel, channel_references in references.items():
+        if channel not in {"occurrence", "magnitude"}:
+            raise ValueError(
+                f"Unknown source-group percentile channel: {channel}"
+            )
+        if not isinstance(channel_references, dict):
+            raise ValueError(
+                f"Channel {channel} group references must be a mapping."
+            )
+        for group, reference in channel_references.items():
+            if group not in FEATURE_GROUPS:
+                raise ValueError(
+                    f"Unknown source-group percentile reference: {group}"
+                )
+            values = np.asarray(reference, dtype=float)
+            if np.isfinite(values).any():
+                usable_reference = True
+
+    if not usable_reference:
+        raise ValueError(
+            "Explicit frozen Train-derived source-group percentile references "
+            "must contain at least one finite reference array."
+        )
+
+
 def apply_group_percentile_calibration(
     frame: pd.DataFrame,
     references: dict[str, dict[str, np.ndarray]],
@@ -2999,9 +3048,12 @@ def apply_group_percentile_calibration(
     """Map raw source-group scores to frozen Train percentile references.
 
     All raw group scores, family counts, coverage, availability, and support
-    columns are preserved unchanged. Missing group references or unavailable
-    raw group scores remain NaN and are never zero-filled.
+    columns are preserved unchanged. Missing group references, constant
+    (degenerate) references, or unavailable raw group scores remain NaN and
+    are never zero-filled or assigned a neutral percentile. Constant
+    references are marked unavailable and excluded from aggregation weights.
     """
+    validate_frozen_group_percentile_references(references)
     calibrated = frame.copy()
     group_weights = _calibration_group_weights(features)
 
@@ -3013,6 +3065,8 @@ def apply_group_percentile_calibration(
         for group in FEATURE_GROUPS:
             raw_column = f"{channel}_{group}"
             percentile_column = f"{raw_column}_percentile"
+            availability_column = f"{percentile_column}_available"
+            constant_column = f"{raw_column}_reference_constant"
             if raw_column in calibrated.columns:
                 raw_values = pd.to_numeric(
                     calibrated[raw_column],
@@ -3022,10 +3076,22 @@ def apply_group_percentile_calibration(
                 raw_values = np.full(len(calibrated), np.nan)
 
             reference = channel_reference.get(group)
-            if reference is not None and np.asarray(reference).size:
+            if reference is None:
+                finite_reference = np.asarray([], dtype=float)
+            else:
+                reference_array = np.asarray(reference, dtype=float)
+                finite_reference = reference_array[
+                    np.isfinite(reference_array)
+                ]
+
+            reference_constant = bool(
+                finite_reference.size
+                and np.all(finite_reference == finite_reference[0])
+            )
+            if finite_reference.size and not reference_constant:
                 group_percentile = empirical_percentile(
                     raw_values,
-                    reference,
+                    finite_reference,
                 )
             else:
                 group_percentile = np.full(
@@ -3034,8 +3100,14 @@ def apply_group_percentile_calibration(
                     dtype=float,
                 )
 
-            calibrated[percentile_column] = group_percentile
             valid = np.isfinite(group_percentile)
+            calibrated[percentile_column] = group_percentile
+            calibrated[availability_column] = valid
+            calibrated[constant_column] = np.full(
+                len(calibrated),
+                reference_constant,
+                dtype=bool,
+            )
             weight = group_weights[group]
             weighted_total += np.where(
                 valid,
@@ -3054,6 +3126,9 @@ def apply_group_percentile_calibration(
             available_weight,
             out=np.full(len(calibrated), np.nan, dtype=float),
             where=available_weight > 0,
+        )
+        calibrated[f"{channel}_raw_percentile_available"] = (
+            available_weight > 0
         )
 
     occurrence = calibrated["occurrence_raw_percentile"].to_numpy(
@@ -3080,19 +3155,12 @@ def apply_group_percentile_calibration(
         where=available_weight > 0,
     )
 
-    observed = _support_boolean_mask(
-        calibrated["has_observed_events"],
-        "has_observed_events",
-    )
-    if (
-        calibrated.loc[observed, "personal_daily_score"]
-        .isna()
-        .any()
-    ):
-        raise RuntimeError(
-            "Daily score fusion failed for an observed day."
+    if "has_observed_events" in calibrated.columns:
+        observed = _support_boolean_mask(
+            calibrated["has_observed_events"],
+            "has_observed_events",
         )
-    calibrated.loc[~observed, "personal_daily_score"] = np.nan
+        calibrated.loc[~observed, "personal_daily_score"] = np.nan
     return calibrated
 
 
@@ -3102,16 +3170,13 @@ def calibrate_daily_scores(
     references: dict[str, dict[str, np.ndarray]] | None = None,
     features: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Calibrate daily scores with frozen source-group percentile references.
+    """Calibrate daily scores with explicit frozen Train references.
 
-    Production callers must pass Train-only references built with
-    ``build_train_group_percentile_references``. If omitted, references are
-    derived from the supplied validation frame for backwards compatibility
-    with legacy callers; no per-user adaptation and no Test-derived
-    references are used.
+    ``references`` is required and must come from
+    ``build_train_group_percentile_references``. There is deliberately no
+    Validation- or Test-derived fallback.
     """
-    if references is None:
-        references = build_group_percentile_references(validation)
+    validate_frozen_group_percentile_references(references)
 
     calibrated_validation = apply_group_percentile_calibration(
         validation,
@@ -3133,6 +3198,38 @@ def calibrate_daily_scores(
 def build_temporal_windows(
     daily_scores: pd.DataFrame,
 ) -> pd.DataFrame:
+
+    def summarize_window(
+        sample: np.ndarray,
+    ) -> tuple[float, float, float, int]:
+        finite = sample[np.isfinite(sample)]
+        if finite.size:
+            maximum = float(finite.max())
+            mean = float(finite.mean())
+            score = (
+                WINDOW_MAX_WEIGHT * maximum
+                + WINDOW_MEAN_WEIGHT * mean
+            )
+            return maximum, mean, score, int(finite.size)
+        return np.nan, np.nan, np.nan, 0
+
+    raw_group_columns = [
+        f"{channel}_{group}"
+        for channel in ("occurrence", "magnitude")
+        for group in FEATURE_GROUPS
+        if f"{channel}_{group}" in daily_scores.columns
+    ]
+    percentile_group_columns = [
+        f"{column}_percentile"
+        for column in raw_group_columns
+        if f"{column}_percentile" in daily_scores.columns
+    ]
+    family_count_columns = [
+        f"{channel}_family_count_{group}"
+        for channel in ("occurrence", "magnitude")
+        for group in FEATURE_GROUPS
+        if f"{channel}_family_count_{group}" in daily_scores.columns
+    ]
 
     records = []
 
@@ -3157,6 +3254,28 @@ def build_temporal_windows(
         scores = user_frame[
             "personal_daily_score"
         ].to_numpy(dtype=float)
+
+        raw_arrays = {
+            column: pd.to_numeric(
+                user_frame[column],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            for column in raw_group_columns
+        }
+        percentile_arrays = {
+            column: pd.to_numeric(
+                user_frame[column],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            for column in percentile_group_columns
+        }
+        family_count_arrays = {
+            column: pd.to_numeric(
+                user_frame[column],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            for column in family_count_columns
+        }
 
         if len(user_frame) < WINDOW_SIZE:
             continue
@@ -3183,32 +3302,9 @@ def build_temporal_windows(
                 start:end + 1
             ]
 
-            sample = sample[
-                np.isfinite(sample)
-            ]
+            maximum, mean, score, _ = summarize_window(sample)
 
-            if sample.size:
-
-                maximum = float(
-                    sample.max()
-                )
-
-                mean = float(
-                    sample.mean()
-                )
-
-                score = (
-                    WINDOW_MAX_WEIGHT * maximum
-                    + WINDOW_MEAN_WEIGHT * mean
-                )
-
-            else:
-
-                maximum = np.nan
-                mean = np.nan
-                score = np.nan
-
-            records.append({
+            record = {
                 "user_id": str(user_id),
 
                 "window_start_date": pd.Timestamp(
@@ -3222,7 +3318,43 @@ def build_temporal_windows(
                 "window_max_daily_score": maximum,
                 "window_mean_daily_score": mean,
                 "personal_window_score": score,
-            })
+            }
+
+            # Preserve independent source-group evidence alongside the
+            # compatibility scalar. Every group and channel is aggregated
+            # separately with the same frozen window max/mean rule.
+            for column, array in raw_arrays.items():
+                _, _, group_score, valid_days = summarize_window(
+                    array[start:end + 1]
+                )
+                record[f"{column}_window_score"] = group_score
+                record[f"{column}_window_available"] = bool(valid_days)
+
+            for column, array in percentile_arrays.items():
+                maximum, mean, group_score, valid_days = (
+                    summarize_window(array[start:end + 1])
+                )
+                record[f"{column}_window_score"] = group_score
+                record[f"{column}_window_max"] = maximum
+                record[f"{column}_window_mean"] = mean
+                record[f"{column}_window_available"] = bool(valid_days)
+                record[f"{column}_window_valid_days"] = valid_days
+
+            for column, array in family_count_arrays.items():
+                counts = array[start:end + 1]
+                finite_counts = counts[np.isfinite(counts)]
+                if finite_counts.size:
+                    record[f"{column}_window_mean"] = float(
+                        finite_counts.mean()
+                    )
+                    record[f"{column}_window_max"] = float(
+                        finite_counts.max()
+                    )
+                else:
+                    record[f"{column}_window_mean"] = np.nan
+                    record[f"{column}_window_max"] = np.nan
+
+            records.append(record)
 
     result = pd.DataFrame.from_records(
         records
@@ -3775,6 +3907,15 @@ def run(
         for group in FEATURE_GROUPS
     }
 
+    constant_group_references = [
+        f"{channel}_{group}"
+        for channel, channel_references in (
+            group_percentile_references.items()
+        )
+        for group, reference in channel_references.items()
+        if reference.size and np.all(reference == reference[0])
+    ]
+
     # --------------------------------------------------------
     # SAVE OUTPUTS
     # --------------------------------------------------------
@@ -3870,6 +4011,22 @@ def run(
 
             "group_percentile_coverage_columns": (
                 "{occurrence,magnitude}_group_percentile_coverage"
+            ),
+
+            "group_percentile_availability_columns": (
+                "{occurrence,magnitude}_{group}_percentile_available"
+            ),
+
+            "constant_reference_diagnostic_columns": (
+                "{occurrence,magnitude}_{group}_reference_constant"
+            ),
+
+            "constant_reference_groups": constant_group_references,
+
+            "constant_reference_policy": (
+                "Constant source-group references are unavailable (NaN score, "
+                "availability false), exclude their group weight, and are "
+                "never represented by a neutral 0.5 percentile."
             ),
 
             "final_score_combination": (
@@ -3977,6 +4134,13 @@ def run(
 
             "independent_group_scores_exposed": (
                 "occurrence_{group} / magnitude_{group}"
+            ),
+
+            "window_group_evidence_exposed_to_layer5": (
+                "{occurrence,magnitude}_{group}_percentile_window_score, "
+                "_window_available, _window_valid_days; raw "
+                "{occurrence,magnitude}_{group}_window_score; and "
+                "{occurrence,magnitude}_family_count_{group}_window_mean/max"
             ),
 
             "window_max_mean_weights": [WINDOW_MAX_WEIGHT, WINDOW_MEAN_WEIGHT],

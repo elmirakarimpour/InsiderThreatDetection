@@ -3,6 +3,7 @@ import pandas as pd
 
 from insider_threat_detection.training.personal_profile import (
     apply_thresholds,
+    build_group_percentile_references,
     build_personal_profiles,
     build_temporal_windows,
     calculate_daily_scores,
@@ -55,8 +56,15 @@ def test_inactive_days_have_no_daily_score_or_active_hour_magnitude():
         FEATURES,
     )
     test_raw = calculate_daily_scores(train, profiles, FEATURES)
+    reference_raw = calculate_daily_scores(train, profiles, FEATURES)
+    references = build_group_percentile_references(reference_raw)
 
-    validation, test = calibrate_daily_scores(validation_raw, test_raw)
+    validation, test = calibrate_daily_scores(
+        validation_raw,
+        test_raw,
+        references=references,
+        features=FEATURES,
+    )
     inactive = ~test["has_observed_events"]
 
     assert test.loc[inactive, "occurrence_raw"].isna().all()

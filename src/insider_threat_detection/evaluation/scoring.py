@@ -36,6 +36,31 @@ PERSONAL_PROFILE_WINDOW_FILES = {
     "validation": PERSONAL_PROFILE_DIR / "validation_personal_windows.csv.gz",
     "test": PERSONAL_PROFILE_DIR / "test_personal_windows.csv.gz",
 }
+PERSONAL_PROFILE_GROUPS = (
+    "hourly_pattern",
+    "email",
+    "file",
+    "http",
+    "device",
+    "logon",
+    "general",
+)
+PERSONAL_PROFILE_GROUP_EVIDENCE_COLUMNS = [
+    column
+    for channel in ("occurrence", "magnitude")
+    for group in PERSONAL_PROFILE_GROUPS
+    for column in (
+        f"{channel}_{group}_window_score",
+        f"{channel}_{group}_window_available",
+        f"{channel}_{group}_percentile_window_score",
+        f"{channel}_{group}_percentile_window_max",
+        f"{channel}_{group}_percentile_window_mean",
+        f"{channel}_{group}_percentile_window_available",
+        f"{channel}_{group}_percentile_window_valid_days",
+        f"{channel}_family_count_{group}_window_mean",
+        f"{channel}_family_count_{group}_window_max",
+    )
+]
 HYBRID_QUANTILES = (0.90, 0.95, 0.975)
 HYBRID_BILSTM_WEIGHT = 0.50
 HYBRID_PROFILE_WEIGHT = 0.50
@@ -397,8 +422,15 @@ def _load_profile_windows(
         raise ValueError(
             f"Personal Profile {split} file missing columns: {sorted(missing)}"
         )
+    group_evidence_columns = [
+        column
+        for column in PERSONAL_PROFILE_GROUP_EVIDENCE_COLUMNS
+        if column in profile.columns
+    ]
     profile = _canonicalize_keys(
-        profile[JOIN_KEYS + ["personal_window_score"]],
+        profile[
+            JOIN_KEYS + ["personal_window_score", *group_evidence_columns]
+        ],
         split,
         "Personal Profile",
     ).rename(columns={"personal_window_score": "profile_score"})
@@ -406,10 +438,37 @@ def _load_profile_windows(
         dtype=float
     )
     profile["profile_score"] = np.where(np.isfinite(values), values, np.nan)
+    for column in group_evidence_columns:
+        if column.endswith("_available"):
+            series = profile[column]
+            if pd.api.types.is_bool_dtype(series):
+                profile[column] = series.fillna(False).astype(bool)
+            else:
+                profile[column] = (
+                    series.astype("string")
+                    .str.strip()
+                    .str.lower()
+                    .map({
+                        "true": True,
+                        "false": False,
+                        "1": True,
+                        "0": False,
+                    })
+                    .fillna(False)
+                    .astype(bool)
+                )
+        else:
+            numeric = pd.to_numeric(
+                profile[column],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            profile[column] = np.where(np.isfinite(numeric), numeric, np.nan)
     return profile, {
         "profile_windows_file": str(profile_path),
         "profile_windows_file_available": True,
         "profile_rows": int(len(profile)),
+        "profile_group_evidence_columns": group_evidence_columns,
+        "profile_group_evidence_available": bool(group_evidence_columns),
     }
 
 
@@ -448,6 +507,11 @@ def _prepare_channel_frame(
             raise ValueError(
                 f"Personal Profile {split} input missing profile_score column."
             )
+        profile_group_columns = [
+            column
+            for column in PERSONAL_PROFILE_GROUP_EVIDENCE_COLUMNS
+            if column in profile_merge.columns
+        ]
         profile_merge["_profile_key_matched"] = 1
         merged = base.merge(
             profile_merge,
@@ -460,6 +524,11 @@ def _prepare_channel_frame(
             raise RuntimeError(
                 f"{split}: left join changed the BiLSTM window count."
             )
+        for column in profile_group_columns:
+            if column.endswith("_available"):
+                merged[column] = (
+                    merged[column].fillna(False).astype(bool)
+                )
         profile_matched = (
             merged.pop("_profile_key_matched")
             .fillna(0)

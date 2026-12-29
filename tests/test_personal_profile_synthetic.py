@@ -785,9 +785,15 @@ class TestPersonalProfileSynthetic(unittest.TestCase):
                 msg=f"{column} is unavailable for a new Device activity.",
             )
 
+        references = pp.build_train_group_percentile_references(
+            self.train,
+            DEVICE_FEATURES,
+        )
         validation_scores, _ = pp.calibrate_daily_scores(
             raw_scores,
             raw_scores.copy(),
+            references=references,
+            features=DEVICE_FEATURES,
         )
 
         self.assertTrue(
@@ -1483,21 +1489,9 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
                     calibrated[column],
                     before[column],
                 )
+        observed_constant_references = 0
+        observed_nonconstant_references = 0
         for group in pp.FEATURE_GROUPS:
-            for channel in ("occurrence", "magnitude"):
-                percentile_column = f"{channel}_{group}_percentile"
-                self.assertIn(percentile_column, calibrated.columns)
-                expected = pp.empirical_percentile(
-                    before[f"{channel}_{group}"].to_numpy(dtype=float),
-                    references[channel][group],
-                )
-                np.testing.assert_allclose(
-                    calibrated[percentile_column].to_numpy(dtype=float),
-                    expected,
-                    equal_nan=True,
-                )
-                values = calibrated[percentile_column].dropna()
-                self.assertTrue(((values >= 0.0) & (values <= 1.0)).all())
             self.assertIn(
                 f"occurrence_family_count_{group}",
                 calibrated.columns,
@@ -1506,6 +1500,51 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
                 f"magnitude_family_count_{group}",
                 calibrated.columns,
             )
+            for channel in ("occurrence", "magnitude"):
+                percentile_column = f"{channel}_{group}_percentile"
+                availability_column = f"{percentile_column}_available"
+                constant_column = f"{channel}_{group}_reference_constant"
+                self.assertIn(percentile_column, calibrated.columns)
+                self.assertIn(availability_column, calibrated.columns)
+                self.assertIn(constant_column, calibrated.columns)
+                reference = np.asarray(
+                    references[channel][group],
+                    dtype=float,
+                )
+                is_constant = bool(
+                    reference.size
+                    and np.all(reference == reference[0])
+                )
+                if is_constant:
+                    observed_constant_references += 1
+                    self.assertTrue(
+                        calibrated[percentile_column].isna().all()
+                    )
+                    self.assertFalse(
+                        calibrated[availability_column].any()
+                    )
+                    self.assertTrue(calibrated[constant_column].all())
+                    continue
+
+                observed_nonconstant_references += 1
+                expected = pp.empirical_percentile(
+                    before[f"{channel}_{group}"].to_numpy(dtype=float),
+                    reference,
+                )
+                self.assertFalse(calibrated[constant_column].any())
+                np.testing.assert_allclose(
+                    calibrated[percentile_column].to_numpy(dtype=float),
+                    expected,
+                    equal_nan=True,
+                )
+                np.testing.assert_array_equal(
+                    calibrated[availability_column].to_numpy(dtype=bool),
+                    np.isfinite(expected),
+                )
+                values = calibrated[percentile_column].dropna()
+                self.assertTrue(((values >= 0.0) & (values <= 1.0)).all())
+        self.assertGreater(observed_nonconstant_references, 0)
+        self.assertGreater(observed_constant_references, 0)
         self.assertTrue(
             np.isfinite(calibrated["personal_daily_score"]).all()
         )
@@ -1566,6 +1605,279 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
         )
         self.assertTrue(
             incomplete["personal_daily_score"].notna().all()
+        )
+
+    def test_empirical_percentile_is_tie_aware_mid_rank(self):
+        reference = np.array([1.0, 2.0, 2.0, 2.0, 5.0, np.nan])
+        values = np.array([
+            0.0, 1.0, 1.5, 2.0, 5.0, 6.0, np.nan, np.inf,
+        ])
+        result = pp.empirical_percentile(values, reference)
+        np.testing.assert_allclose(
+            result,
+            [0.0, 0.1, 0.2, 0.5, 0.9, 1.0, np.nan, np.nan],
+            equal_nan=True,
+        )
+        equal_reference = pp.empirical_percentile(
+            np.array([3.0, 4.0, 5.0]),
+            np.array([4.0, 4.0, 4.0]),
+        )
+        np.testing.assert_allclose(equal_reference, [0.0, 0.5, 1.0])
+        with self.assertRaisesRegex(ValueError, "empty reference"):
+            pp.empirical_percentile(values, np.array([np.nan]))
+
+    def test_constant_reference_is_unavailable_and_excluded_from_weights(self):
+        features = ["logon_event_count", "email_event_count"]
+        frame = pd.DataFrame({
+            "user_id": ["u1", "u1"],
+            "date": pd.to_datetime(["2020-01-01", "2020-01-02"]),
+            "has_observed_events": [True, True],
+            "occurrence_logon": [0.2, 0.4],
+            "magnitude_logon": [0.1, 0.3],
+            "occurrence_email": [0.5, 0.7],
+            "magnitude_email": [0.6, 0.8],
+        })
+        references = {
+            "occurrence": {
+                "logon": np.array([0.1, 0.2, 0.3]),
+                "email": np.ones(4),
+            },
+            "magnitude": {
+                "logon": np.array([0.1, 0.2, 0.3]),
+                "email": np.ones(4),
+            },
+        }
+        calibrated = pp.apply_group_percentile_calibration(
+            frame,
+            references,
+            features=features,
+        )
+        weights = pp.source_group_weights(features)
+        for channel in ("occurrence", "magnitude"):
+            expected_channel_percentile = pp.empirical_percentile(
+                frame[f"{channel}_logon"].to_numpy(dtype=float),
+                references[channel]["logon"],
+            )
+            np.testing.assert_allclose(
+                calibrated[f"{channel}_logon_percentile"].to_numpy(
+                    dtype=float
+                ),
+                expected_channel_percentile,
+                equal_nan=True,
+            )
+            self.assertTrue(
+                calibrated[f"{channel}_email_percentile"].isna().all()
+            )
+            self.assertFalse(
+                calibrated[f"{channel}_email_percentile_available"].any()
+            )
+            self.assertTrue(
+                calibrated[f"{channel}_email_reference_constant"].all()
+            )
+            self.assertTrue(
+                calibrated[f"{channel}_logon_percentile_available"].all()
+            )
+            np.testing.assert_allclose(
+                calibrated[f"{channel}_group_percentile_coverage"].to_numpy(
+                    dtype=float
+                ),
+                weights["logon"],
+            )
+            np.testing.assert_allclose(
+                calibrated[f"{channel}_raw_percentile"].to_numpy(dtype=float),
+                expected_channel_percentile,
+                equal_nan=True,
+            )
+        expected_daily = (
+            pp.OCCURRENCE_WEIGHT * calibrated["occurrence_raw_percentile"]
+            + pp.MAGNITUDE_WEIGHT * calibrated["magnitude_raw_percentile"]
+        )
+        np.testing.assert_allclose(
+            calibrated["personal_daily_score"].to_numpy(dtype=float),
+            expected_daily.to_numpy(dtype=float),
+            equal_nan=True,
+        )
+
+        all_constant_references = {
+            "occurrence": {"email": np.ones(3)},
+            "magnitude": {"email": np.ones(3)},
+        }
+        unavailable = pp.apply_group_percentile_calibration(
+            frame[
+                [
+                    "user_id",
+                    "date",
+                    "has_observed_events",
+                    "occurrence_email",
+                    "magnitude_email",
+                ]
+            ],
+            all_constant_references,
+            features=features,
+        )
+        self.assertTrue(
+            unavailable["personal_daily_score"].isna().all()
+        )
+        self.assertFalse(
+            unavailable["occurrence_raw_percentile_available"].any()
+        )
+        self.assertFalse(
+            unavailable["magnitude_raw_percentile_available"].any()
+        )
+
+    def test_calibration_requires_explicit_train_references(self):
+        features = ["logon_event_count"]
+        frame = pd.DataFrame({
+            "user_id": ["u1", "u1"],
+            "date": pd.to_datetime(["2020-01-01", "2020-01-02"]),
+            "has_observed_events": [True, True],
+            "occurrence_logon": [0.2, 0.4],
+            "magnitude_logon": [0.1, 0.3],
+        })
+        with self.assertRaisesRegex(
+            ValueError,
+            "Train-derived source-group percentile references are required",
+        ):
+            pp.calibrate_daily_scores(
+                frame,
+                frame.copy(),
+                features=features,
+            )
+        with self.assertRaisesRegex(ValueError, "Train-derived"):
+            pp.calibrate_daily_scores(
+                frame,
+                frame.copy(),
+                references=None,
+                features=features,
+            )
+        with self.assertRaisesRegex(ValueError, "at least one finite"):
+            pp.calibrate_daily_scores(
+                frame,
+                frame.copy(),
+                references={},
+                features=features,
+            )
+        with self.assertRaisesRegex(ValueError, "at least one finite"):
+            pp.calibrate_daily_scores(
+                frame,
+                frame.copy(),
+                references={
+                    "occurrence": {"logon": np.array([np.nan])},
+                },
+                features=features,
+            )
+        with self.assertRaisesRegex(ValueError, "Train-derived"):
+            pp.apply_group_percentile_calibration(
+                frame,
+                None,
+                features=features,
+            )
+        explicit_references = {
+            "occurrence": {"logon": np.array([0.1, 0.2, 0.3])},
+            "magnitude": {"logon": np.array([0.1, 0.2, 0.3])},
+        }
+        calibrated_validation, calibrated_test = pp.calibrate_daily_scores(
+            frame,
+            frame.copy(),
+            references=explicit_references,
+            features=features,
+        )
+        self.assertTrue(
+            np.isfinite(
+                calibrated_validation["personal_daily_score"].to_numpy(
+                    dtype=float
+                )
+            ).all()
+        )
+        self.assertTrue(
+            np.isfinite(
+                calibrated_test["personal_daily_score"].to_numpy(dtype=float)
+            ).all()
+        )
+
+    def test_temporal_windows_expose_group_evidence_and_support(self):
+        dates = pd.date_range("2024-01-01", periods=7)
+        logon_occurrence = np.array([0.1, 0.2, 0.0, 0.4, 0.3, 0.5, 0.6])
+        logon_percentile = np.array(
+            [0.2, np.nan, 0.4, 0.6, 0.8, 1.0, 0.0]
+        )
+        family_counts = np.array([1.0, 2.0, 0.0, 1.0, 2.0, 2.0, 1.0])
+        daily = pd.DataFrame({
+            "user_id": ["u1"] * 7,
+            "date": dates,
+            "has_observed_events": [True] * 7,
+            "personal_daily_score": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+            "occurrence_logon": logon_occurrence,
+            "magnitude_logon": np.full(7, 0.2),
+            "occurrence_logon_percentile": logon_percentile,
+            "magnitude_logon_percentile": np.linspace(0.1, 0.7, 7),
+            "occurrence_family_count_logon": family_counts,
+            "magnitude_family_count_logon": family_counts,
+            "occurrence_email": np.full(7, np.nan),
+            "occurrence_email_percentile": np.full(7, np.nan),
+        })
+
+        def expected_window_score(values: np.ndarray) -> float:
+            finite = values[np.isfinite(values)]
+            if not finite.size:
+                return np.nan
+            return float(
+                pp.WINDOW_MAX_WEIGHT * finite.max()
+                + pp.WINDOW_MEAN_WEIGHT * finite.mean()
+            )
+
+        windows = pp.build_temporal_windows(daily)
+        self.assertEqual(len(windows), 1)
+        window = windows.iloc[0]
+        self.assertAlmostEqual(
+            float(window["occurrence_logon_window_score"]),
+            expected_window_score(logon_occurrence),
+        )
+        self.assertTrue(bool(window["occurrence_logon_window_available"]))
+        self.assertAlmostEqual(
+            float(window["occurrence_logon_percentile_window_score"]),
+            expected_window_score(logon_percentile),
+        )
+        self.assertAlmostEqual(
+            float(window["occurrence_logon_percentile_window_max"]),
+            float(np.nanmax(logon_percentile)),
+        )
+        self.assertAlmostEqual(
+            float(window["occurrence_logon_percentile_window_mean"]),
+            float(np.nanmean(logon_percentile)),
+        )
+        self.assertTrue(
+            bool(window["occurrence_logon_percentile_window_available"])
+        )
+        self.assertEqual(
+            int(window["occurrence_logon_percentile_window_valid_days"]),
+            6,
+        )
+        self.assertAlmostEqual(
+            float(window["occurrence_family_count_logon_window_mean"]),
+            float(family_counts.mean()),
+        )
+        self.assertAlmostEqual(
+            float(window["occurrence_family_count_logon_window_max"]),
+            float(family_counts.max()),
+        )
+        self.assertTrue(pd.isna(window["occurrence_email_window_score"]))
+        self.assertFalse(bool(window["occurrence_email_window_available"]))
+        self.assertTrue(
+            pd.isna(window["occurrence_email_percentile_window_score"])
+        )
+        self.assertFalse(
+            bool(window["occurrence_email_percentile_window_available"])
+        )
+        self.assertEqual(
+            int(window["occurrence_email_percentile_window_valid_days"]),
+            0,
+        )
+        self.assertAlmostEqual(
+            float(window["personal_window_score"]),
+            expected_window_score(
+                daily["personal_daily_score"].to_numpy(dtype=float)
+            ),
         )
 
     def test_train_reference_builder_rejects_single_date(self):

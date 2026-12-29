@@ -568,6 +568,114 @@ def test_fusion_left_join_preserves_windows_and_records_missing_channels():
     assert prepared["cluster_available"].tolist() == [False] * 4
 
 
+def test_personal_profile_group_evidence_survives_layer5_merge():
+    bilstm = _bilstm_rows(
+        ["u1", "u1", "u2", "u2"],
+        ["2024-01-01", "2024-01-08", "2024-01-01", "2024-01-08"],
+        ["2024-01-07", "2024-01-14", "2024-01-07", "2024-01-14"],
+        [0.1, 0.2, 0.3, 0.4],
+    )
+    profile = _profile_rows(
+        ["u1", "u1", "u2"],
+        ["2024-01-01", "2024-01-08", "2024-01-01"],
+        ["2024-01-07", "2024-01-14", "2024-01-07"],
+        [0.5, None, 0.8],
+    )
+    profile["occurrence_logon_percentile_window_score"] = [0.75, 0.25, None]
+    profile["occurrence_logon_percentile_window_available"] = [
+        True, True, False,
+    ]
+    profile["magnitude_logon_window_score"] = [0.4, 0.8, 0.1]
+    profile["magnitude_logon_window_available"] = [True, False, True]
+    profile["occurrence_family_count_logon_window_mean"] = [1.5, 2.0, np.nan]
+
+    prepared, summary = scoring_module._prepare_channel_frame(
+        bilstm,
+        profile,
+        split="test",
+        clustering_enabled=False,
+    )
+
+    assert len(prepared) == 4
+    np.testing.assert_allclose(
+        prepared["occurrence_logon_percentile_window_score"].to_numpy(
+            dtype=float
+        ),
+        [0.75, 0.25, np.nan, np.nan],
+        equal_nan=True,
+    )
+    assert prepared[
+        "occurrence_logon_percentile_window_available"
+    ].tolist() == [True, True, False, False]
+    np.testing.assert_allclose(
+        prepared["magnitude_logon_window_score"].to_numpy(dtype=float),
+        [0.4, 0.8, 0.1, np.nan],
+        equal_nan=True,
+    )
+    assert prepared["magnitude_logon_window_available"].tolist() == [
+        True, False, True, False,
+    ]
+    np.testing.assert_allclose(
+        prepared["occurrence_family_count_logon_window_mean"].to_numpy(
+            dtype=float
+        ),
+        [1.5, 2.0, np.nan, np.nan],
+        equal_nan=True,
+    )
+    assert "profile_available" in prepared.columns
+    assert summary["profile_matched_rows"] == 3
+
+
+def test_load_profile_windows_preserves_group_evidence(tmp_path, monkeypatch):
+    profile = _profile_rows(
+        ["u1", "u2"],
+        ["2024-02-01", "2024-02-01"],
+        ["2024-02-07", "2024-02-07"],
+        [0.3, 0.8],
+    )
+    profile["occurrence_logon_percentile_window_score"] = [0.6, None]
+    profile["occurrence_logon_percentile_window_available"] = [True, False]
+    profile["magnitude_logon_window_score"] = [0.4, 0.2]
+    profile["magnitude_logon_window_available"] = [True, True]
+    profile["occurrence_family_count_logon_window_mean"] = [2.0, None]
+    profile = profile.rename(
+        columns={"profile_score": "personal_window_score"}
+    )
+    profile_path = tmp_path / "profile_test.csv.gz"
+    profile.to_csv(profile_path, index=False, compression="gzip")
+    monkeypatch.setitem(
+        scoring_module.PERSONAL_PROFILE_WINDOW_FILES,
+        "test",
+        profile_path,
+    )
+
+    loaded, metadata = scoring_module._load_profile_windows("test")
+
+    assert loaded is not None
+    assert metadata["profile_group_evidence_available"] is True
+    assert "occurrence_logon_percentile_window_score" in metadata[
+        "profile_group_evidence_columns"
+    ]
+    assert loaded["occurrence_logon_percentile_window_available"].tolist() == [
+        True, False,
+    ]
+    np.testing.assert_allclose(
+        loaded["occurrence_logon_percentile_window_score"].to_numpy(
+            dtype=float
+        ),
+        [0.6, np.nan],
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        loaded["occurrence_family_count_logon_window_mean"].to_numpy(
+            dtype=float
+        ),
+        [2.0, np.nan],
+        equal_nan=True,
+    )
+    assert float(loaded["profile_score"].iloc[0]) == pytest.approx(0.3)
+
+
 def test_fusion_legacy_50_50_matches_legacy_formula_and_single_threshold_system():
     validation = _bilstm_rows(
         ["u1"] * 6,
