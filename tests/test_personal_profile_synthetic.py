@@ -1251,6 +1251,106 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
         self.assertTrue(pp.is_ratio_feature("http_top_host_share"))
         self.assertTrue(pp.is_ratio_feature("hour_bin_08_11_share"))
 
+    def test_removable_transfer_features_share_one_family(self):
+        removable = {
+            "file_to_removable_count",
+            "file_from_removable_count",
+            "file_removable_activity_count",
+        }
+        self.assertEqual(pp.REMOVABLE_TRANSFER_FEATURES, removable)
+        self.assertEqual(
+            {pp.feature_family(feature) for feature in removable},
+            {"file:removable_transfer"},
+        )
+        pp.validate_registry_consistency()
+
+    def test_top_k_family_aggregation_does_not_zero_pad(self):
+        matrix = np.array([
+            [2.0, np.nan, np.nan],
+            [1.0, 3.0, 2.0],
+            [np.nan, np.nan, np.nan],
+        ])
+        scores, available = pp.top_k_row_mean(matrix, 2)
+        np.testing.assert_allclose(scores[:2], [2.0, 2.5])
+        self.assertTrue(np.isnan(scores[2]))
+        np.testing.assert_array_equal(available, [1, 3, 0])
+
+    def test_file_group_uses_top_two_families_and_exposes_counts(self):
+        features = [
+            "file_event_count",
+            "file_open_count",
+            "file_to_removable_count",
+            "file_from_removable_count",
+            "file_removable_activity_count",
+        ]
+        dates = pd.date_range("2020-01-06", periods=14, freq="D")
+        rows = []
+        for index, date in enumerate(dates):
+            rows.append({
+                "user_id": "FILE_USER",
+                "date": date,
+                "has_observed_events": True,
+                "file_event_count": 5.0,
+                "file_open_count": 2.0 if index % 2 == 0 else 0.0,
+                "file_to_removable_count": 1.0 if index % 4 == 0 else 0.0,
+                "file_from_removable_count": 1.0 if index % 6 == 0 else 0.0,
+                "file_removable_activity_count": (
+                    1.0 if index % 4 == 0 or index % 6 == 0 else 0.0
+                ),
+            })
+        train = pd.DataFrame(rows)
+        profiles = pp.build_personal_profiles(train, features)
+
+        scoring = pd.DataFrame([{
+            "user_id": "FILE_USER",
+            "date": pd.Timestamp("2020-02-03"),
+            "has_observed_events": True,
+            "file_event_count": 8.0,
+            "file_open_count": 1.0,
+            "file_to_removable_count": 0.0,
+            "file_from_removable_count": 0.0,
+            "file_removable_activity_count": 0.0,
+        }])
+        scored = pp.calculate_daily_scores(
+            scoring,
+            profiles,
+            features,
+        )
+
+        # Per-feature diagnostics remain present alongside the independent
+        # group score and its available-family count.
+        self.assertIn("feature_occurrence__file_removable_activity_count", scored.columns)
+        self.assertIn("feature_magnitude__file_removable_activity_count", scored.columns)
+        self.assertIn("occurrence_file", scored.columns)
+        self.assertIn("magnitude_file", scored.columns)
+        self.assertEqual(int(scored.loc[0, "occurrence_family_count_file"]), 3)
+        self.assertEqual(int(scored.loc[0, "magnitude_family_count_file"]), 2)
+
+        removable_scores = [
+            float(scored.loc[0, f"feature_occurrence__{feature}"])
+            for feature in (
+                "file_to_removable_count",
+                "file_from_removable_count",
+                "file_removable_activity_count",
+            )
+        ]
+        family_scores = [
+            float(scored.loc[0, "feature_occurrence__file_event_count"]),
+            float(scored.loc[0, "feature_occurrence__file_open_count"]),
+            float(np.mean(removable_scores)),
+        ]
+        expected_top_two = float(np.mean(sorted(family_scores)[-2:]))
+        self.assertAlmostEqual(
+            float(scored.loc[0, "occurrence_file"]),
+            expected_top_two,
+            places=12,
+        )
+
+        # A group with no available family keeps NaN score and zero count;
+        # it is not padded with fabricated zero scores.
+        self.assertTrue(pd.isna(scored.loc[0, "occurrence_logon"]))
+        self.assertEqual(int(scored.loc[0, "occurrence_family_count_logon"]), 0)
+
 
 # ============================================================
 # TEST RUNNER

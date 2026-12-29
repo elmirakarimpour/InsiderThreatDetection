@@ -137,6 +137,10 @@ WINDOW_SIZE = 7
 WINDOW_MAX_WEIGHT = 0.50
 WINDOW_MEAN_WEIGHT = 0.50
 
+# Per source-group family aggregation is fixed in advance and uses only
+# families with finite scores on the row (never zero-padded).
+FAMILY_TOP_K = 2
+
 USER_CALIBRATION_PRIOR_STRENGTH = 30.0
 MIN_USER_CALIBRATION_WINDOWS = 10
 
@@ -215,6 +219,12 @@ WEEKEND_SOURCE_FEATURES = {
 WEEKEND_OCCURRENCE_FEATURES = frozenset({
     "weekend_event_count",
     *SOURCE_TEMPORAL_PARENTS,
+})
+
+REMOVABLE_TRANSFER_FEATURES = frozenset({
+    "file_to_removable_count",
+    "file_from_removable_count",
+    "file_removable_activity_count",
 })
 
 WEEKEND_SUPPORT_COLUMNS = frozenset({
@@ -410,6 +420,7 @@ def validate_registry_consistency() -> None:
         | set(SIGNED_FEATURES)
         | set(CALENDAR_CONTEXT_FEATURES)
         | set(RATIO_FEATURES)
+        | set(REMOVABLE_TRANSFER_FEATURES)
     )
     unknown = sorted(registry_names - canonical)
     if unknown:
@@ -439,6 +450,17 @@ def validate_registry_consistency() -> None:
             "Weekend source-feature registry does not match source "
             "temporal parent registry."
         )
+
+    if REMOVABLE_TRANSFER_FEATURES - canonical:
+        raise ValueError(
+            "Removable-transfer registry references unknown features: "
+            f"{sorted(REMOVABLE_TRANSFER_FEATURES - canonical)}"
+        )
+    for feature in REMOVABLE_TRANSFER_FEATURES:
+        if feature_family(feature) != "file:removable_transfer":
+            raise ValueError(
+                f"{feature} must belong to the file:removable_transfer family."
+            )
     if not WEEKEND_SUPPORT_COLUMNS.issubset(SUPPORT_COLUMNS):
         raise ValueError(
             "Weekend support metadata includes unknown columns: "
@@ -522,6 +544,11 @@ def feature_family(feature: str) -> str:
         return f"{group}:source_activity"
     if name in SOURCE_TEMPORAL_PARENTS:
         return f"{group}:source_temporal"
+    if name in REMOVABLE_TRANSFER_FEATURES:
+        # To/from/union removable counts are correlated views of one transfer
+        # behavior. Keep them in one family so File scoring does not triple
+        # count the same evidence.
+        return f"{group}:removable_transfer"
 
     parent = feature_parent_source(feature)
     if parent:
@@ -2104,6 +2131,46 @@ def safe_row_mean(
     )
 
 
+def top_k_row_mean(
+    matrix: np.ndarray,
+    k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Mean of up to the top k finite values per row.
+
+    Missing families are never filled with zero. The second output is the
+    number of available (finite) families on each row before selecting top k.
+    """
+    values = np.asarray(matrix, dtype=float)
+    if values.ndim != 2:
+        raise ValueError("Family score matrix must be two-dimensional.")
+    if k < 1:
+        raise ValueError("Top-k family aggregation requires k >= 1.")
+
+    row_count, family_count = values.shape
+    finite = np.isfinite(values)
+    available_count = finite.sum(axis=1).astype(np.int32)
+    result = np.full(row_count, np.nan, dtype=float)
+
+    if family_count == 0:
+        return result, available_count
+
+    selected_k = min(int(k), family_count)
+    filled = np.where(finite, values, -np.inf)
+    top = np.sort(filled, axis=1)[:, -selected_k:]
+    top = np.where(np.isfinite(top), top, np.nan)
+
+    top_valid = np.isfinite(top)
+    top_count = top_valid.sum(axis=1)
+    top_total = np.where(top_valid, top, 0.0).sum(axis=1)
+    result = np.divide(
+        top_total,
+        top_count,
+        out=result,
+        where=top_count > 0,
+    )
+    return result, available_count
+
+
 # ============================================================================
 # DAILY PERSONAL SCORING
 # ============================================================================
@@ -2449,6 +2516,8 @@ def calculate_daily_scores(
 
     occurrence_columns = []
     magnitude_columns = []
+    occurrence_family_count_columns = []
+    magnitude_family_count_columns = []
     occurrence_group_values: dict[str, np.ndarray] = {}
     magnitude_group_values: dict[str, np.ndarray] = {}
 
@@ -2476,15 +2545,24 @@ def calculate_daily_scores(
             family_occurrence_values.append(occ)
             family_magnitude_values.append(mag)
 
-        occurrence_group = (
-            safe_row_mean(np.column_stack(family_occurrence_values))
+        occurrence_matrix = (
+            np.column_stack(family_occurrence_values)
             if family_occurrence_values
-            else np.full(row_count, np.nan)
+            else np.empty((row_count, 0), dtype=float)
         )
-        magnitude_group = (
-            safe_row_mean(np.column_stack(family_magnitude_values))
+        magnitude_matrix = (
+            np.column_stack(family_magnitude_values)
             if family_magnitude_values
-            else np.full(row_count, np.nan)
+            else np.empty((row_count, 0), dtype=float)
+        )
+
+        occurrence_group, occurrence_family_count = top_k_row_mean(
+            occurrence_matrix,
+            FAMILY_TOP_K,
+        )
+        magnitude_group, magnitude_family_count = top_k_row_mean(
+            magnitude_matrix,
+            FAMILY_TOP_K,
         )
 
         occurrence_group_values[group_name] = occurrence_group
@@ -2492,10 +2570,24 @@ def calculate_daily_scores(
 
         occurrence_column = f"occurrence_{group_name}"
         magnitude_column = f"magnitude_{group_name}"
+        occurrence_count_column = (
+            f"occurrence_family_count_{group_name}"
+        )
+        magnitude_count_column = (
+            f"magnitude_family_count_{group_name}"
+        )
         output[occurrence_column] = occurrence_group
         output[magnitude_column] = magnitude_group
+        output[occurrence_count_column] = occurrence_family_count
+        output[magnitude_count_column] = magnitude_family_count
         occurrence_columns.append(occurrence_column)
         magnitude_columns.append(magnitude_column)
+        occurrence_family_count_columns.append(
+            occurrence_count_column
+        )
+        magnitude_family_count_columns.append(
+            magnitude_count_column
+        )
 
     def fixed_weight_group_score(
         group_values: dict[str, np.ndarray],
@@ -3514,7 +3606,24 @@ def run(
                 "robust deviation for signed and cyclic features"
             ),
 
-            "feature_aggregation": "within-family mean, then within-group mean, then fixed sqrt-family-count group weights",
+            "feature_aggregation": (
+                "within-family mean, then mean of up to top-2 available "
+                "family scores per source group with no zero padding, then "
+                "fixed sqrt-family-count group weights"
+            ),
+
+            "family_top_k": FAMILY_TOP_K,
+
+            "family_aggregation_no_zero_padding": True,
+
+            "available_family_counts_exposed": (
+                "occurrence_family_count_{group} / "
+                "magnitude_family_count_{group}"
+            ),
+
+            "independent_group_scores_exposed": (
+                "occurrence_{group} / magnitude_{group}"
+            ),
 
             "window_max_mean_weights": [WINDOW_MAX_WEIGHT, WINDOW_MEAN_WEIGHT],
 
