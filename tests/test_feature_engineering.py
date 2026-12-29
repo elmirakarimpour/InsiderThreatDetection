@@ -485,6 +485,66 @@ def test_label_independence_absent_or_ignored_answers(tmp_path):
     assert forbidden.isdisjoint({column.lower() for column in frame_with.columns})
 
 
+def test_layer2_feature_groups_partition_canonical_behavioral_schema():
+    import yaml
+
+    contract_path = ROOT / "configs" / "experiment_contract.yaml"
+    contract = yaml.safe_load(contract_path.read_text(encoding="utf-8"))
+    retained = contract["layer1_representation"]["retained_feature_columns"]
+    layer2 = contract["layer2"]["input"]
+    groups = layer2["feature_groups"]
+
+    expected_counts = {
+        "general": 7,
+        "hourly_pattern": 12,
+        "logon": 12,
+        "device": 17,
+        "file": 25,
+        "email": 25,
+        "http": 14,
+    }
+    assert set(groups) == set(expected_counts)
+    for group_name, expected_count in expected_counts.items():
+        features = groups[group_name]["features"]
+        assert groups[group_name]["expected_count"] == expected_count
+        assert len(features) == expected_count
+        assert len(set(features)) == expected_count
+
+    all_group_features = [
+        feature
+        for group_name in expected_counts
+        for feature in groups[group_name]["features"]
+    ]
+    assert len(all_group_features) == 112
+    assert len(set(all_group_features)) == 112
+    assert all(feature in retained for feature in all_group_features)
+    assert all(retained.count(feature) == 1 for feature in all_group_features)
+
+    context = layer2["context_features"]
+    assert context == ["is_weekend", "day_of_week_sin", "day_of_week_cos"]
+    assert len(context) == 3
+    assert all(feature in retained for feature in context)
+    assert set(context).isdisjoint(all_group_features)
+    for group_name in expected_counts:
+        assert set(groups[group_name]["features"]).isdisjoint(context)
+
+    assert set(all_group_features) | set(context) == set(retained)
+    assert len(retained) == 115
+    assert len(set(retained)) == 115
+    assert layer2["input_feature_count"] == 115
+    assert layer2["behavioral_feature_count"] == 112
+    assert layer2["context_feature_count"] == 3
+
+    # Live Layer 1 feature list agrees with the frozen contract manifest.
+    assert set(FEATURE_COLUMNS) == set(retained) | {"file_other_count"}
+    report_path = ROOT / "data" / "interim" / "phase2_preprocessing_report.json"
+    if report_path.is_file():
+        import json
+
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["retained_features"] == retained
+
+
 def test_source_availability_absent_marks_missing_source_without_merging_sources():
     events = pd.DataFrame([
         _event_rows("u1", "2024-01-01", 9, "logon", "logon"),

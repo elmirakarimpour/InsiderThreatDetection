@@ -19,6 +19,15 @@ from insider_threat_detection.data.feature_engineering import (
     load_source_availability_from_report,
     source_availability_for_day,
 )
+from insider_threat_detection.data.preprocessing import (
+    DAY_MASK_CODES,
+    LAYER2_INPUT_DATASET_VERSION,
+    LAYER2_TRANSFORM_IMPLEMENTATION_VERSION,
+)
+
+DAY_STATUS_UNAVAILABLE = DAY_MASK_CODES["invalid_or_unavailable_position"]
+DAY_STATUS_ZERO_ACTIVITY = DAY_MASK_CODES["observed_zero_activity_day"]
+DAY_STATUS_ACTIVE = DAY_MASK_CODES["observed_active_day"]
 
 
 def _read_date_column(values: pd.Series, *, source: str) -> pd.Series:
@@ -628,13 +637,38 @@ def complete_daily_user_panel_file(
     }
 
 
+def encode_day_status_mask(
+    observed: np.ndarray,
+    available: np.ndarray | None = None,
+) -> np.ndarray:
+    """Encode day status with 0=unavailable, 1=zero-activity, 2=active.
+
+    Missing or unavailable positions always remain code 0 and are never
+    converted into observed zero-activity days.
+    """
+    observed_array = np.asarray(observed, dtype=bool)
+    if available is None:
+        available_array = np.ones(observed_array.shape, dtype=bool)
+    else:
+        available_array = np.asarray(available, dtype=bool)
+        if available_array.shape != observed_array.shape:
+            raise ValueError("available mask must have the same shape as observed.")
+    mask = np.zeros(observed_array.shape, dtype=np.uint8)
+    mask[available_array & ~observed_array] = DAY_STATUS_ZERO_ACTIVITY
+    mask[available_array & observed_array] = DAY_STATUS_ACTIVE
+    return mask
+
+
 def build_user_sequences(
     frame: pd.DataFrame,
     feature_columns: list[str],
     user_column: str,
     timestamp_column: str,
     sequence_length: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    observed_column: str | None = None,
+    return_day_mask: bool = False,
+) -> tuple[np.ndarray, ...]:
     """Build rolling windows only within strictly consecutive calendar-day runs.
 
     This in-memory helper is intended for small datasets and tests. Do not use it
@@ -644,6 +678,12 @@ def build_user_sequences(
     if sequence_length < 1:
         raise ValueError("sequence_length must be at least 1.")
     required = [*feature_columns, user_column, timestamp_column]
+    if return_day_mask:
+        if observed_column is None:
+            raise ValueError(
+                "observed_column is required when return_day_mask=True."
+            )
+        required.append(observed_column)
     missing = sorted(set(required) - set(frame.columns))
     if missing:
         raise ValueError(f"Missing columns: {missing}")
@@ -655,6 +695,7 @@ def build_user_sequences(
     sequences: list[np.ndarray] = []
     users: list[str] = []
     end_times: list[np.datetime64] = []
+    day_masks: list[np.ndarray] = []
 
     for user_id, group in ordered.groupby(user_column, sort=False):
         if group[timestamp_column].duplicated().any():
@@ -666,6 +707,12 @@ def build_user_sequences(
         times = group[timestamp_column].to_numpy(dtype="datetime64[D]")
         if not np.isfinite(values).all():
             raise ValueError(f"Features contain NaN or infinite values for user {user_id}.")
+        observed_values = None
+        if return_day_mask:
+            assert observed_column is not None
+            observed_values = _parse_observed_flags(
+                group[observed_column], observed_column
+            )
 
         # Split at missing calendar days; never bridge an unobserved gap.
         day_differences = np.diff(times).astype("timedelta64[D]").astype(np.int64)
@@ -682,19 +729,33 @@ def build_user_sequences(
                 sequences.append(run_values[start:end + 1])
                 users.append(str(user_id))
                 end_times.append(run_times[end])
+                if return_day_mask:
+                    assert observed_values is not None
+                    day_masks.append(
+                        encode_day_status_mask(
+                            observed_values[start:end + 1],
+                            np.ones(sequence_length, dtype=bool),
+                        )
+                    )
 
     if not sequences:
-        return (
+        result: tuple[np.ndarray, ...] = (
             np.empty((0, sequence_length, len(feature_columns)), dtype=np.float32),
             np.asarray([], dtype=object),
             np.asarray([], dtype="datetime64[ns]"),
         )
+        if return_day_mask:
+            result = (*result, np.empty((0, sequence_length), dtype=np.uint8))
+        return result
 
-    return (
+    result = (
         np.stack(sequences).astype(np.float32),
         np.asarray(users, dtype=object),
         np.asarray(end_times, dtype="datetime64[ns]"),
     )
+    if return_day_mask:
+        result = (*result, np.stack(day_masks).astype(np.uint8))
+    return result
 
 
 
@@ -709,6 +770,12 @@ SEQUENCE_INPUT_FILES = {
 }
 
 SEQUENCE_OUTPUT_DIR = Path("data/processed/sequences")
+LAYER2_SEQUENCE_INPUT_FILES = {
+    "train": Path("data/interim/cert_r52_train_scaled_v2.csv.gz"),
+    "validation": Path("data/interim/cert_r52_validation_scaled_v2.csv.gz"),
+    "test": Path("data/interim/cert_r52_test_scaled_v2.csv.gz"),
+}
+LAYER2_SEQUENCE_OUTPUT_DIR = Path("data/processed/sequences_v2")
 SEQUENCE_LENGTH = 7
 SEQUENCE_CHUNK_SIZE = 50_000
 
@@ -767,29 +834,50 @@ FORBIDDEN_SEQUENCE_COLUMNS = {
 }
 
 
-def _sequence_output_paths(split_name: str) -> dict[str, Path]:
-    split_dir = SEQUENCE_OUTPUT_DIR / split_name
-    return {
+def _sequence_output_paths(
+    split_name: str,
+    *,
+    output_dir: Path = SEQUENCE_OUTPUT_DIR,
+    include_day_mask: bool = False,
+) -> dict[str, Path]:
+    split_dir = output_dir / split_name
+    paths = {
         "features": split_dir / "features.npy",
         "window_indices": split_dir / "window_indices.npy",
         "metadata": split_dir / "metadata.csv.gz",
     }
+    if include_day_mask:
+        paths["day_mask"] = split_dir / "day_mask.npy"
+    return paths
 
 
-def _sequence_partial_paths(split_name: str) -> dict[str, Path]:
-    final_paths = _sequence_output_paths(split_name)
+def _sequence_partial_paths(
+    split_name: str,
+    *,
+    output_dir: Path = SEQUENCE_OUTPUT_DIR,
+    include_day_mask: bool = False,
+) -> dict[str, Path]:
+    final_paths = _sequence_output_paths(
+        split_name,
+        output_dir=output_dir,
+        include_day_mask=include_day_mask,
+    )
     return {
         name: path.with_name(path.name + ".partial")
         for name, path in final_paths.items()
     }
 
 
-def _read_sequence_feature_schema() -> list[str]:
+def _read_sequence_feature_schema(
+    input_files: dict[str, Path] | None = None,
+) -> list[str]:
     """Validate the three scaled split schemas and return ordered features."""
 
+    if input_files is None:
+        input_files = SEQUENCE_INPUT_FILES
     reference_columns: list[str] | None = None
 
-    for split_name, path in SEQUENCE_INPUT_FILES.items():
+    for split_name, path in input_files.items():
         if not path.is_file():
             raise FileNotFoundError(
                 f"Scaled {split_name} file not found: {path}"
@@ -975,10 +1063,13 @@ def _count_split_windows(
     *,
     sequence_length: int,
     chunksize: int,
+    input_files: dict[str, Path] | None = None,
 ) -> dict[str, int | str]:
     """First streaming pass: validate a split and count its rolling windows."""
 
-    input_path = SEQUENCE_INPUT_FILES[split_name]
+    if input_files is None:
+        input_files = SEQUENCE_INPUT_FILES
+    input_path = input_files[split_name]
     last_state: dict[str, tuple[pd.Timestamp, int]] = {}
     user_ids_seen: set[str] = set()
 
@@ -1073,12 +1164,25 @@ def _write_split_sequence_arrays(
     *,
     sequence_length: int,
     chunksize: int,
+    input_files: dict[str, Path] | None = None,
+    output_dir: Path = SEQUENCE_OUTPUT_DIR,
+    include_day_mask: bool = False,
 ) -> dict[str, int | float | str]:
     """Second streaming pass: write one feature matrix and window row indices."""
 
-    input_path = SEQUENCE_INPUT_FILES[split_name]
-    output_paths = _sequence_output_paths(split_name)
-    partial_paths = _sequence_partial_paths(split_name)
+    if input_files is None:
+        input_files = SEQUENCE_INPUT_FILES
+    input_path = input_files[split_name]
+    output_paths = _sequence_output_paths(
+        split_name,
+        output_dir=output_dir,
+        include_day_mask=include_day_mask,
+    )
+    partial_paths = _sequence_partial_paths(
+        split_name,
+        output_dir=output_dir,
+        include_day_mask=include_day_mask,
+    )
 
     rows_expected = int(split_stats["rows"])
     windows_expected = int(split_stats["window_count"])
@@ -1101,9 +1205,18 @@ def _write_split_sequence_arrays(
         dtype=np.int64,
         shape=(windows_expected, sequence_length),
     )
+    day_mask = None
+    if include_day_mask:
+        day_mask = np.lib.format.open_memmap(
+            partial_paths["day_mask"],
+            mode="w+",
+            dtype=np.uint8,
+            shape=(windows_expected, sequence_length),
+        )
 
     buffers: dict[str, deque[int]] = {}
     observed_buffers: dict[str, deque[bool]] = {}
+    date_buffers: dict[str, deque[pd.Timestamp]] = {}
     last_dates: dict[str, pd.Timestamp] = {}
 
     row_cursor = 0
@@ -1111,7 +1224,8 @@ def _write_split_sequence_arrays(
     users_with_windows: set[str] = set()
     first_window_end: pd.Timestamp | None = None
     last_window_end: pd.Timestamp | None = None
-
+    mask_counts = np.zeros(3, dtype=np.int64)
+    observed_days_total = 0
     metadata_columns = SEQUENCE_OUTPUT_METADATA_COLUMNS
 
     try:
@@ -1151,10 +1265,12 @@ def _write_split_sequence_arrays(
                     if last_dates.get(user_id) != previous_day:
                         buffers[user_id] = deque(maxlen=sequence_length)
                         observed_buffers[user_id] = deque(maxlen=sequence_length)
+                        date_buffers[user_id] = deque(maxlen=sequence_length)
 
                     user_buffer = buffers[user_id]
                     user_buffer.append(row_cursor + local_index)
                     observed_buffers[user_id].append(bool(observed[local_index]))
+                    date_buffers[user_id].append(day)
                     last_dates[user_id] = day
 
                     if len(user_buffer) == sequence_length:
@@ -1167,6 +1283,37 @@ def _write_split_sequence_arrays(
                         window_start = day - pd.Timedelta(
                             days=sequence_length - 1
                         )
+                        if include_day_mask:
+                            expected_window_dates = [
+                                window_start + pd.Timedelta(days=offset)
+                                for offset in range(sequence_length)
+                            ]
+                            valid_positions = np.array(
+                                [
+                                    actual == expected
+                                    for actual, expected in zip(
+                                        date_buffers[user_id],
+                                        expected_window_dates,
+                                    )
+                                ],
+                                dtype=bool,
+                            )
+                            if len(valid_positions) != sequence_length:
+                                raise RuntimeError(
+                                    f"{split_name}: window calendar alignment failed."
+                                )
+                            window_mask = encode_day_status_mask(
+                                np.asarray(observed_buffers[user_id], dtype=bool),
+                                valid_positions,
+                            )
+                            assert day_mask is not None
+                            day_mask[window_cursor] = window_mask
+                            mask_counts += np.bincount(
+                                window_mask.ravel(), minlength=3
+                            ).astype(np.int64)
+                            observed_days_total += int(
+                                sum(observed_buffers[user_id])
+                            )
                         metadata_row: dict[str, object] = {
                             "sequence_index": window_cursor,
                             "user_id": user_id,
@@ -1229,10 +1376,24 @@ def _write_split_sequence_arrays(
         if first_window_end is None or last_window_end is None:
             raise RuntimeError(f"{split_name}: no windows were written.")
 
+        if include_day_mask:
+            if int(mask_counts[DAY_STATUS_ACTIVE]) != observed_days_total:
+                raise RuntimeError(
+                    f"{split_name}: day-mask active cells disagree with observed days."
+                )
+            if int(mask_counts.sum()) != windows_expected * sequence_length:
+                raise RuntimeError(
+                    f"{split_name}: day-mask cell count mismatch."
+                )
+
         feature_matrix.flush()
         window_indices.flush()
+        if day_mask is not None:
+            day_mask.flush()
         del feature_matrix
         del window_indices
+        if day_mask is not None:
+            del day_mask
 
     except Exception:
         # Release mapped files before cleanup, especially on Windows.
@@ -1244,11 +1405,15 @@ def _write_split_sequence_arrays(
             del window_indices
         except UnboundLocalError:
             pass
+        try:
+            del day_mask
+        except (UnboundLocalError, TypeError):
+            pass
         for partial_path in partial_paths.values():
             partial_path.unlink(missing_ok=True)
         raise
 
-    return {
+    result = {
         **split_stats,
         "window_count": window_cursor,
         "users_with_windows": len(users_with_windows),
@@ -1266,6 +1431,24 @@ def _write_split_sequence_arrays(
             partial_paths["window_indices"].stat().st_size / (1024 ** 2), 2
         ),
     }
+    if include_day_mask:
+        result.update(
+            {
+                "day_mask_file": str(output_paths["day_mask"]),
+                "day_mask_shape": [windows_expected, sequence_length],
+                "day_mask_dtype": "uint8",
+                "day_mask_codes": dict(DAY_MASK_CODES),
+                "day_mask_counts": {
+                    "invalid_or_unavailable_position": int(mask_counts[0]),
+                    "observed_zero_activity_day": int(mask_counts[1]),
+                    "observed_active_day": int(mask_counts[2]),
+                },
+                "day_mask_size_mb": round(
+                    partial_paths["day_mask"].stat().st_size / (1024 ** 2), 2
+                ),
+            }
+        )
+    return result
 
 
 def build_split_sequences(
@@ -1273,6 +1456,10 @@ def build_split_sequences(
     sequence_length: int = SEQUENCE_LENGTH,
     chunksize: int = SEQUENCE_CHUNK_SIZE,
     overwrite: bool = False,
+    input_files: dict[str, Path] | None = None,
+    output_dir: Path | None = None,
+    include_day_mask: bool = False,
+    report_metadata: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build rolling, consecutive-day windows separately for each split.
 
@@ -1285,6 +1472,11 @@ def build_split_sequences(
         raise ValueError("sequence_length must be at least 2.")
     if chunksize < 1:
         raise ValueError("chunksize must be at least 1.")
+    if input_files is None:
+        input_files = SEQUENCE_INPUT_FILES
+    if output_dir is None:
+        output_dir = SEQUENCE_OUTPUT_DIR
+    output_dir = Path(output_dir)
 
     print("=" * 70)
     print("SPLIT-WISE SEQUENCE GENERATION")
@@ -1293,18 +1485,30 @@ def build_split_sequences(
     print("Window step: 1 day")
     print("Windows crossing split boundaries: disabled")
 
-    feature_columns = _read_sequence_feature_schema()
+    feature_columns = _read_sequence_feature_schema(input_files)
+    if len(feature_columns) != 115:
+        raise ValueError(
+            f"Expected 115 model input features, found {len(feature_columns)}."
+        )
     print(f"Model features: {len(feature_columns)}")
 
     all_final_paths: list[Path] = []
     all_partial_paths: list[Path] = []
-    for split_name in SEQUENCE_INPUT_FILES:
-        final_paths = _sequence_output_paths(split_name)
-        partial_paths = _sequence_partial_paths(split_name)
+    for split_name in input_files:
+        final_paths = _sequence_output_paths(
+            split_name,
+            output_dir=output_dir,
+            include_day_mask=include_day_mask,
+        )
+        partial_paths = _sequence_partial_paths(
+            split_name,
+            output_dir=output_dir,
+            include_day_mask=include_day_mask,
+        )
         all_final_paths.extend(final_paths.values())
         all_partial_paths.extend(partial_paths.values())
 
-    report_path = SEQUENCE_OUTPUT_DIR / "phase2_sequence_report.json"
+    report_path = output_dir / "phase2_sequence_report.json"
     report_partial = report_path.with_name(report_path.name + ".partial")
     all_final_paths.append(report_path)
     all_partial_paths.append(report_partial)
@@ -1324,16 +1528,17 @@ def build_split_sequences(
             f"{formatted}\nPass overwrite=True only after validation."
         )
 
-    SEQUENCE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     # Pass 1 for each split: count exact windows and validate source profiles.
     split_counts: dict[str, dict[str, int | str]] = {}
-    for split_name in SEQUENCE_INPUT_FILES:
+    for split_name in input_files:
         split_counts[split_name] = _count_split_windows(
             split_name,
             feature_columns,
             sequence_length=sequence_length,
             chunksize=chunksize,
+            input_files=input_files,
         )
 
     bytes_for_feature_matrices = sum(
@@ -1353,12 +1558,12 @@ def build_split_sequences(
         f"Window indices: {bytes_for_indices / (1024 ** 3):.2f} GiB"
     )
 
-    split_reports: dict[str, dict[str, int | float | str | list[int]]] = {}
+    split_reports: dict[str, dict[str, object]] = {}
     committed_paths: list[Path] = []
 
     try:
         # Pass 2: write feature matrices, index arrays, and window metadata.
-        for split_name in SEQUENCE_INPUT_FILES:
+        for split_name in input_files:
             print(f"\nWriting {split_name.upper()} sequences...")
             split_reports[split_name] = _write_split_sequence_arrays(
                 split_name,
@@ -1366,9 +1571,12 @@ def build_split_sequences(
                 split_counts[split_name],
                 sequence_length=sequence_length,
                 chunksize=chunksize,
+                input_files=input_files,
+                output_dir=output_dir,
+                include_day_mask=include_day_mask,
             )
 
-        report = {
+        report: dict[str, object] = {
             "project": "InsiderThreatDetection",
             "dataset": "CERT r5.2",
             "method": "Rolling per-user windows of consecutive calendar days",
@@ -1398,7 +1606,7 @@ def build_split_sequences(
             "metadata_columns": SEQUENCE_OUTPUT_METADATA_COLUMNS,
             "input_files": {
                 split_name: str(path)
-                for split_name, path in SEQUENCE_INPUT_FILES.items()
+                for split_name, path in input_files.items()
             },
             "storage_format": {
                 "features": "float32 NumPy array, one row per user-day",
@@ -1409,25 +1617,54 @@ def build_split_sequences(
                     "a float32 batch with shape (batch, sequence_length, features)."
                 ),
             },
+            "day_mask": (
+                {
+                    "enabled": True,
+                    "shape": ["N", sequence_length],
+                    "dtype": "uint8",
+                    "codes": dict(DAY_MASK_CODES),
+                    "semantics": (
+                        "0=invalid/unavailable position, 1=observed zero-activity day, "
+                        "2=observed active day; unavailable positions are never "
+                        "converted to zero-activity days."
+                    ),
+                    "alignment": "Row i aligns with window_indices[i] and metadata sequence_index=i.",
+                }
+                if include_day_mask
+                else {"enabled": False}
+            ),
             "split_statistics": split_reports,
             "labels_used": False,
             "answers_directory_accessed": False,
             "test_set_status": (
-                "Sequence windows were constructed from the scaled Test split only; "
+                "Sequence windows were constructed from the frozen scaled Test split only; "
                 "no labels or Test statistics were used to fit preprocessing or select features."
             ),
             "validation_passed": True,
         }
+        if report_metadata:
+            report.update(report_metadata)
 
         with report_partial.open("w", encoding="utf-8") as report_file:
             json.dump(report, report_file, indent=4, ensure_ascii=False)
 
         # Commit all outputs only after every split has passed validation.
         rename_pairs: list[tuple[Path, Path]] = []
-        for split_name in SEQUENCE_INPUT_FILES:
-            partial_paths = _sequence_partial_paths(split_name)
-            final_paths = _sequence_output_paths(split_name)
-            for key in ("features", "window_indices", "metadata"):
+        for split_name in input_files:
+            partial_paths = _sequence_partial_paths(
+                split_name,
+                output_dir=output_dir,
+                include_day_mask=include_day_mask,
+            )
+            final_paths = _sequence_output_paths(
+                split_name,
+                output_dir=output_dir,
+                include_day_mask=include_day_mask,
+            )
+            keys = ["features", "window_indices", "metadata"]
+            if include_day_mask:
+                keys.append("day_mask")
+            for key in keys:
                 rename_pairs.append((partial_paths[key], final_paths[key]))
         rename_pairs.append((report_partial, report_path))
 
@@ -1463,6 +1700,107 @@ def build_split_sequences(
     print(f"\nJSON report: {report_path}")
     print("SEQUENCE VALIDATION: PASSED")
     return report
+
+
+def build_layer2_split_sequences(
+    *,
+    sequence_length: int = SEQUENCE_LENGTH,
+    chunksize: int = SEQUENCE_CHUNK_SIZE,
+    overwrite: bool = False,
+) -> dict[str, object]:
+    """Build versioned Layer 2 sequences with recoverable seven-day masks."""
+    return build_split_sequences(
+        sequence_length=sequence_length,
+        chunksize=chunksize,
+        overwrite=overwrite,
+        input_files=LAYER2_SEQUENCE_INPUT_FILES,
+        output_dir=LAYER2_SEQUENCE_OUTPUT_DIR,
+        include_day_mask=True,
+        report_metadata={
+            "input_dataset_version": LAYER2_INPUT_DATASET_VERSION,
+            "transform_implementation_version": (
+                LAYER2_TRANSFORM_IMPLEMENTATION_VERSION
+            ),
+            "materialized_sequence_shape": ["N", sequence_length, 115],
+        },
+    )
+
+
+def verify_sequence_day_mask_alignment(
+    features_path: str | Path,
+    indices_path: str | Path,
+    mask_path: str | Path,
+    metadata_path: str | Path,
+    *,
+    chunksize: int = 100_000,
+) -> dict:
+    """Verify (N,7,115) materialization and mask/metadata/calendar alignment."""
+    features = np.load(features_path, mmap_mode="r")
+    indices = np.load(indices_path, mmap_mode="r")
+    mask = np.load(mask_path, mmap_mode="r")
+    if features.ndim != 2 or features.shape[1] != 115:
+        raise ValueError(f"Unexpected feature matrix shape: {features.shape}")
+    if indices.ndim != 2 or indices.shape[1] != 7:
+        raise ValueError(f"Unexpected window_indices shape: {indices.shape}")
+    if mask.shape != indices.shape or mask.dtype != np.uint8:
+        raise ValueError(
+            f"Day mask shape/dtype mismatch: shape={mask.shape}, dtype={mask.dtype}"
+        )
+    if indices.size and (indices.min() < 0 or indices.max() >= features.shape[0]):
+        raise ValueError("window_indices contain out-of-range feature rows.")
+    if not np.isin(mask, (0, 1, 2)).all():
+        raise ValueError("Day mask contains invalid status codes.")
+
+    metadata_reader = pd.read_csv(
+        metadata_path,
+        chunksize=chunksize,
+        dtype={"user_id": "string"},
+    )
+    row_cursor = 0
+    verified_windows = 0
+    for metadata_chunk in metadata_reader:
+        chunk_rows = len(metadata_chunk)
+        expected_indices = np.arange(row_cursor, row_cursor + chunk_rows)
+        if not np.array_equal(
+            metadata_chunk["sequence_index"].to_numpy(),
+            expected_indices,
+        ):
+            raise ValueError("Metadata sequence_index is not aligned with mask rows.")
+        mask_chunk = np.asarray(mask[row_cursor:row_cursor + chunk_rows])
+        if not np.array_equal(
+            metadata_chunk["end_day_has_observed_events"].to_numpy(dtype=bool),
+            mask_chunk[:, -1] == DAY_STATUS_ACTIVE,
+        ):
+            raise ValueError("End-day activity disagrees with day mask.")
+        if not np.array_equal(
+            metadata_chunk["window_observed_days"].to_numpy(dtype=np.int64),
+            (mask_chunk == DAY_STATUS_ACTIVE).sum(axis=1),
+        ):
+            raise ValueError("window_observed_days disagrees with day mask.")
+        # Materialize a bounded batch to verify the (N,7,115) tensor contract.
+        batch = np.asarray(
+            features[np.asarray(indices[row_cursor:row_cursor + chunk_rows])],
+            dtype=np.float32,
+        )
+        if batch.shape != (chunk_rows, 7, 115):
+            raise ValueError(f"Materialized batch shape mismatch: {batch.shape}")
+        if not np.isfinite(batch).all():
+            raise ValueError("Materialized sequence batch contains non-finite values.")
+        row_cursor += chunk_rows
+        verified_windows += chunk_rows
+
+    if row_cursor != len(indices):
+        raise ValueError("Metadata row count disagrees with window_indices length.")
+    return {
+        "window_count": verified_windows,
+        "sequence_shape": [verified_windows, 7, 115],
+        "day_mask_shape": list(mask.shape),
+        "day_mask_counts": {
+            "invalid_or_unavailable_position": int((mask == 0).sum()),
+            "observed_zero_activity_day": int((mask == 1).sum()),
+            "observed_active_day": int((mask == 2).sum()),
+        },
+    }
 
 
 def load_sequence_batch(
@@ -1520,6 +1858,11 @@ def main() -> None:
         help="Build rolling seven-day sequences from the scaled splits.",
     )
     parser.add_argument(
+        "--layer2-sequences",
+        action="store_true",
+        help="Build versioned Layer 2 seven-day sequences with day masks.",
+    )
+    parser.add_argument(
         "--sequence-length",
         type=int,
         default=SEQUENCE_LENGTH,
@@ -1536,6 +1879,14 @@ def main() -> None:
         help="Replace canonical outputs only after validation passes.",
     )
     args = parser.parse_args()
+
+    if args.layer2_sequences:
+        build_layer2_split_sequences(
+            sequence_length=args.sequence_length,
+            chunksize=args.chunksize,
+            overwrite=args.overwrite,
+        )
+        return
 
     if args.build_sequences:
         build_split_sequences(
