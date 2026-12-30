@@ -47,6 +47,7 @@ from insider_threat_detection.training.layer2_losses import (
 )
 from insider_threat_detection.training.layer2_pipeline import (
     SeedAcceptanceEvidence,
+    _write_summary_markdown,
     build_score1_frame,
     compute_zero_baseline,
     configure_determinism,
@@ -1121,3 +1122,70 @@ def test_spearman_correlation_handles_ties_and_length_mismatch():
     assert math.isnan(spearman_correlation(np.array([1.0, 1.0, 1.0]), np.array([1.0, 2.0, 3.0])))
     with pytest.raises(ValueError):
         spearman_correlation(np.array([1.0, 2.0]), np.array([1.0]))
+
+
+def test_summary_writer_accepts_full_acceptance_report_and_root_manifest_shape(
+    tmp_path,
+):
+    active_indices = np.arange(50, dtype=np.int64)
+    base_scores = np.linspace(0.1, 2.0, len(active_indices))
+    evidence_by_seed: dict[int, SeedAcceptanceEvidence] = {}
+    for seed in CONFIG.seeds:
+        evidence_by_seed[int(seed)] = SeedAcceptanceEvidence(
+            seed=int(seed),
+            active_sequence_indices=active_indices.copy(),
+            active_scores=base_scores + 0.0001 * seed,
+            latent_std=[0.5] * 32,
+            collapsed_dimensions=[],
+            active_model_loss=0.4,
+            active_zero_baseline_error=1.0,
+            all_window_model_loss=0.5,
+            all_window_zero_baseline_error=1.0,
+        )
+    acceptance = evaluate_acceptance_criteria(CONFIG, evidence_by_seed)
+    full_report = {"acceptance": acceptance}
+    seed_diagnostics = {
+        int(seed): {
+            "best_epoch": 1,
+            "epochs_completed": 2,
+            "final_train_weighted_loss": 0.4,
+            "restored_best_checkpoint_train_weighted_loss": 0.41,
+            "selection_active_endpoint_loss": 0.4,
+            "selection_all_window_weighted_loss": 0.5,
+            "active_endpoint_improvement_vs_zero": 0.6,
+            "all_window_improvement_vs_zero": 0.5,
+            "latent_collapse": {"collapsed_dimension_count": 0},
+            "active_final_day_selection_window_count": 50,
+            "unavailable_score1_count_selection": 0,
+        }
+        for seed in CONFIG.seeds
+    }
+    root_manifest = {
+        "run_id": "summary-test",
+        "git": {"commit": "abc123", "branch": "research/improvements"},
+        "environment": {
+            "device": "cpu",
+            "determinism": {"limitations": ["example limitation"]},
+        },
+        "config": {"sha256": CONFIG.sha256},
+        "data": {
+            "all_zero_baseline": {
+                "active_endpoint_group_balanced_huber_error": 1.0,
+                "all_window_weighted_group_balanced_huber_error": 1.0,
+            }
+        },
+    }
+    summary_path = tmp_path / "layer2_summary.md"
+    _write_summary_markdown(
+        summary_path,
+        acceptance_report=full_report,
+        root_manifest=root_manifest,
+        seed_diagnostics=seed_diagnostics,
+    )
+    text = summary_path.read_text(encoding="utf-8")
+    assert "Overall acceptance: **PASS**" in text
+    assert "summary-test" in text
+    assert "abc123" in text
+    assert "example limitation" in text
+    assert "42 vs 43" in text
+    assert text.count(" vs ") == 10

@@ -1564,17 +1564,20 @@ def _write_summary_markdown(
     root_manifest: dict[str, Any],
     seed_diagnostics: dict[int, dict[str, Any]],
 ) -> None:
-    criteria = acceptance_report["criteria"]
+    # Accept either the run-level report (with nested "acceptance") or the
+    # acceptance payload itself.
+    acceptance = acceptance_report.get("acceptance", acceptance_report)
+    criteria = acceptance["criteria"]
     lines = [
         "# Layer 2 BiLSTM Autoencoder Acceptance Summary",
         "",
-        f"- Run ID: `{root_manifest['root_run_id']}`",
+        f"- Run ID: `{root_manifest['run_id']}`",
         f"- Git commit: `{root_manifest['git']['commit']}`",
         f"- Branch: `{root_manifest['git']['branch']}`",
         f"- Device: `{root_manifest['environment']['device']}`",
         f"- Config SHA256: `{root_manifest['config']['sha256']}`",
-        f"- Overall acceptance: **{'PASS' if acceptance_report['overall_passed'] else 'FAIL'}**",
-        f"- Failed criteria: `{acceptance_report['failed_criteria']}`",
+        f"- Overall acceptance: **{'PASS' if acceptance['overall_passed'] else 'FAIL'}**",
+        f"- Failed criteria: `{acceptance['failed_criteria']}`",
         "",
         "## Per-seed diagnostics",
         "",
@@ -1584,7 +1587,7 @@ def _write_summary_markdown(
         "Unavailable Score 1 (Selection) |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for seed in acceptance_report["expected_seeds"]:
+    for seed in acceptance["expected_seeds"]:
         diagnostic = seed_diagnostics.get(int(seed))
         if diagnostic is None:
             lines.append(f"| {seed} | MISSING | - | - | - | - | - | - | - | - | - | - |")
@@ -1640,9 +1643,9 @@ def _write_summary_markdown(
         "## Frozen baseline and limitations",
         "",
         f"- All-zero baseline active-endpoint error: "
-        f"{root_manifest['all_zero_baseline']['active_endpoint_group_balanced_huber_error']:.6f}",
+        f"{root_manifest['data']['all_zero_baseline']['active_endpoint_group_balanced_huber_error']:.6f}",
         f"- All-zero baseline all-window weighted error: "
-        f"{root_manifest['all_zero_baseline']['all_window_weighted_group_balanced_huber_error']:.6f}",
+        f"{root_manifest['data']['all_zero_baseline']['all_window_weighted_group_balanced_huber_error']:.6f}",
         "- The all-zero baseline was evaluated once in the exact scaled model input "
         "space with the same groups, features, Huber delta, endpoint, eligibility, "
         "and aggregation, and reused identically across seeds.",
