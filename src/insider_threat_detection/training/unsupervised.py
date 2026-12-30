@@ -1,3 +1,5 @@
+"""Legacy unsupervised training entry point retained for compatibility with existing scoring paths."""
+
 from __future__ import annotations
 
 import argparse

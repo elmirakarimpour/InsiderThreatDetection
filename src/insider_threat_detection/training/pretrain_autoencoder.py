@@ -21,27 +21,27 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from ..models.layer2_bilstm_autoencoder import (
+from ..models.temporal_autoencoder import (
     CHECKPOINT_FORMAT_VERSION,
-    Layer2BiLSTMAutoencoder,
-    load_layer2_checkpoint,
-    save_layer2_checkpoint,
+    TemporalAutoencoder,
+    load_autoencoder_checkpoint,
+    save_autoencoder_checkpoint,
 )
-from .layer2_config import (
-    Layer2Config,
+from .autoencoder_config import (
+    AutoencoderConfig,
     feature_order_hash,
-    load_layer2_config,
+    load_autoencoder_config,
     sha256_file,
 )
-from .layer2_data import (
+from ..data.window_dataset import (
     DAY_MASK_ACTIVE,
     DAY_MASK_INACTIVE,
     DAY_MASK_INVALID,
-    Layer2SequenceDataset,
-    PreparedLayer2Data,
-    prepare_layer2_data,
+    WindowDataset,
+    PreparedWindowData,
+    prepare_window_data,
 )
-from .layer2_losses import (
+from ..losses.reconstruction import (
     SCORE_1_LIMITATION,
     group_balanced_huber_loss,
     group_balanced_huber_weighted_terms,
@@ -92,7 +92,7 @@ def _relative_or_absolute(path: Path, root: Path) -> str:
         return str(path.resolve())
 
 
-def copy_frozen_config(config: Layer2Config, target_path: Path) -> str:
+def copy_frozen_config(config: AutoencoderConfig, target_path: Path) -> str:
     source_bytes = config.path.read_bytes()
     digest = _sha256_bytes(source_bytes)
     if digest != config.sha256:
@@ -334,11 +334,11 @@ def collect_environment(device: torch.device) -> dict[str, Any]:
 
 
 def _model_from_config(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     device: torch.device,
-) -> Layer2BiLSTMAutoencoder:
+) -> TemporalAutoencoder:
     architecture = config.architecture
-    model = Layer2BiLSTMAutoencoder(
+    model = TemporalAutoencoder(
         input_size=config.feature_count,
         sequence_length=config.sequence_length,
         hidden_size=int(architecture["encoder"]["hidden_size_per_direction"]),
@@ -353,7 +353,7 @@ def _model_from_config(
 
 
 def _make_loader(
-    dataset: Layer2SequenceDataset,
+    dataset: WindowDataset,
     *,
     batch_size: int,
     shuffle: bool,
@@ -376,7 +376,7 @@ def _make_loader(
 def _validate_batch_shapes(
     sequences: torch.Tensor,
     day_mask: torch.Tensor,
-    config: Layer2Config,
+    config: AutoencoderConfig,
 ) -> None:
     if sequences.ndim != 3 or tuple(sequences.shape[1:]) != (
         config.sequence_length,
@@ -397,8 +397,8 @@ def _validate_batch_shapes(
 
 
 def compute_zero_baseline(
-    config: Layer2Config,
-    selection_dataset: Layer2SequenceDataset,
+    config: AutoencoderConfig,
+    selection_dataset: WindowDataset,
     *,
     device: torch.device,
     batch_size: int = DEFAULT_EVALUATION_BATCH_SIZE,
@@ -475,9 +475,9 @@ def compute_zero_baseline(
 
 
 def evaluate_active_selection_loss(
-    model: Layer2BiLSTMAutoencoder,
-    active_selection_dataset: Layer2SequenceDataset,
-    config: Layer2Config,
+    model: TemporalAutoencoder,
+    active_selection_dataset: WindowDataset,
+    config: AutoencoderConfig,
     *,
     device: torch.device,
     batch_size: int = DEFAULT_EVALUATION_BATCH_SIZE,
@@ -520,9 +520,9 @@ def evaluate_active_selection_loss(
 
 
 def infer_selection_outputs(
-    model: Layer2BiLSTMAutoencoder,
-    selection_dataset: Layer2SequenceDataset,
-    config: Layer2Config,
+    model: TemporalAutoencoder,
+    selection_dataset: WindowDataset,
+    config: AutoencoderConfig,
     *,
     device: torch.device,
     expected_sequence_indices: np.ndarray | None = None,
@@ -622,9 +622,9 @@ def infer_selection_outputs(
 
 
 def infer_train_outputs(
-    model: Layer2BiLSTMAutoencoder,
-    train_dataset: Layer2SequenceDataset,
-    config: Layer2Config,
+    model: TemporalAutoencoder,
+    train_dataset: WindowDataset,
+    config: AutoencoderConfig,
     *,
     device: torch.device,
     batch_size: int = DEFAULT_EVALUATION_BATCH_SIZE,
@@ -797,9 +797,9 @@ class SeedRunOutcome:
 
 
 def train_seed_run(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     seed: int,
-    data: PreparedLayer2Data,
+    data: PreparedWindowData,
     *,
     seed_dir: Path,
     root_run_id: str,
@@ -904,7 +904,7 @@ def train_seed_run(
             best_selection_loss = selection_active_loss
             best_epoch = epoch
             patience_counter = 0
-            save_layer2_checkpoint(
+            save_autoencoder_checkpoint(
                 seed_dir / "best_checkpoint.pt",
                 model,
                 epoch=epoch,
@@ -951,7 +951,7 @@ def train_seed_run(
     if best_epoch == 0 or not (seed_dir / "best_checkpoint.pt").is_file():
         raise RuntimeError("Training completed without producing a best checkpoint.")
 
-    restored_model, checkpoint_payload = load_layer2_checkpoint(
+    restored_model, checkpoint_payload = load_autoencoder_checkpoint(
         seed_dir / "best_checkpoint.pt",
         map_location=device,
     )
@@ -1294,7 +1294,7 @@ def spearman_correlation(left: np.ndarray, right: np.ndarray) -> float:
 
 
 def evaluate_acceptance_criteria(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     evidence_by_seed: dict[int, SeedAcceptanceEvidence],
 ) -> dict[str, Any]:
     expected_seeds = list(config.seeds)
@@ -1661,18 +1661,18 @@ def _write_summary_markdown(
     path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
-def run_layer2_experiment(
-    config_path: str | Path = "configs/layer2.yaml",
+def run_autoencoder_pretraining(
+    config_path: str | Path = "configs/temporal_autoencoder.yaml",
     *,
     output_root: str | Path | None = None,
     run_id: str | None = None,
     device: str | None = None,
 ) -> dict[str, Any]:
     total_started = time.perf_counter()
-    config = load_layer2_config(config_path)
+    config = load_autoencoder_config(config_path)
     resolved_device = resolve_device(device)
     configure_determinism(int(config.seeds[0]))
-    data = prepare_layer2_data(config)
+    data = prepare_window_data(config)
 
     configured_output_root = Path(
         output_root if output_root is not None else config.outputs["root"]
@@ -1924,7 +1924,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default="configs/layer2.yaml",
+        default="configs/temporal_autoencoder.yaml",
         help="Frozen Layer 2 configuration path.",
     )
     parser.add_argument(
@@ -1943,7 +1943,7 @@ def main() -> None:
         help="Device override: auto, cpu, cuda, or cuda:N.",
     )
     args = parser.parse_args()
-    result = run_layer2_experiment(
+    result = run_autoencoder_pretraining(
         args.config,
         output_root=args.output_root,
         run_id=args.run_id,

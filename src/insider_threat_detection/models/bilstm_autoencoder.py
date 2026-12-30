@@ -1,3 +1,5 @@
+"""Legacy baseline BiLSTM autoencoder retained for compatibility with existing scoring paths."""
+
 from __future__ import annotations
 
 import torch

@@ -10,7 +10,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from .layer2_config import Layer2Config, validate_layer2_v2_reports
+from ..training.autoencoder_config import AutoencoderConfig, validate_preprocessing_reports
 
 DAY_MASK_INVALID = 0
 DAY_MASK_INACTIVE = 1
@@ -45,7 +45,7 @@ class SequenceSplitPaths:
 
 
 def sequence_split_paths(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     split: str,
     *,
     root: str | Path | None = None,
@@ -68,7 +68,7 @@ def sequence_split_paths(
 
 
 def _default_used_hashes(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     artifact_hashes: dict[str, str],
 ) -> dict[str, str]:
     sequences_root = config.preprocessing["sequences_root"].rstrip("/")
@@ -88,8 +88,8 @@ def _default_used_hashes(
     return selected
 
 
-def verify_layer2_artifact_hashes(
-    config: Layer2Config,
+def verify_preprocessing_artifact_hashes(
+    config: AutoencoderConfig,
     *,
     root: str | Path | None = None,
     artifact_hashes: dict[str, str] | None = None,
@@ -131,7 +131,7 @@ def verify_layer2_artifact_hashes(
     return verified
 
 
-class Layer2SequenceDataset(Dataset):
+class WindowDataset(Dataset):
     """Memory-mapped seven-day sequence dataset with aligned day masks.
 
     The feature matrix is accessed through a read-only NumPy memmap. Only the
@@ -404,7 +404,7 @@ def load_split_metadata(
 
 
 def load_selection_metadata(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     *,
     root: str | Path | None = None,
 ) -> pd.DataFrame:
@@ -427,7 +427,7 @@ def load_selection_metadata(
 
 
 def validate_selection_metadata_against_masks(
-    config: Layer2Config,
+    config: AutoencoderConfig,
     selection_metadata: pd.DataFrame,
     *,
     root: str | Path | None = None,
@@ -459,10 +459,10 @@ def validate_selection_metadata_against_masks(
 
 
 @dataclass
-class PreparedLayer2Data:
-    train_dataset: Layer2SequenceDataset
-    selection_dataset: Layer2SequenceDataset
-    active_selection_dataset: Layer2SequenceDataset
+class PreparedWindowData:
+    train_dataset: WindowDataset
+    selection_dataset: WindowDataset
+    active_selection_dataset: WindowDataset
     train_metadata: pd.DataFrame
     selection_metadata: pd.DataFrame
     selection_active_local_positions: np.ndarray
@@ -471,20 +471,20 @@ class PreparedLayer2Data:
     report_hashes: dict[str, str]
 
 
-def prepare_layer2_data(
-    config: Layer2Config,
+def prepare_window_data(
+    config: AutoencoderConfig,
     *,
     root: str | Path | None = None,
-) -> PreparedLayer2Data:
+) -> PreparedWindowData:
     """Verify frozen artifacts and prepare Train plus Selection-only datasets."""
     base = Path(root).resolve() if root is not None else config.root
-    verified_hashes = verify_layer2_artifact_hashes(config, root=base)
-    report_hashes = validate_layer2_v2_reports(config, root=base)
+    verified_hashes = verify_preprocessing_artifact_hashes(config, root=base)
+    report_hashes = validate_preprocessing_reports(config, root=base)
 
     train_paths = sequence_split_paths(config, "train", root=base)
     validation_paths = sequence_split_paths(config, "validation", root=base)
 
-    train_dataset = Layer2SequenceDataset(
+    train_dataset = WindowDataset(
         train_paths.features,
         train_paths.window_indices,
         train_paths.day_mask,
@@ -513,7 +513,7 @@ def prepare_layer2_data(
         root=base,
     )
     selection_indices = selection_metadata["sequence_index"].to_numpy(dtype=np.int64)
-    selection_dataset = Layer2SequenceDataset(
+    selection_dataset = WindowDataset(
         validation_paths.features,
         validation_paths.window_indices,
         validation_paths.day_mask,
@@ -532,7 +532,7 @@ def prepare_layer2_data(
         selection_metadata["end_day_has_observed_events"].to_numpy(dtype=bool)
     )
     active_selection_indices = selection_indices[active_local_positions]
-    active_selection_dataset = Layer2SequenceDataset(
+    active_selection_dataset = WindowDataset(
         validation_paths.features,
         validation_paths.window_indices,
         validation_paths.day_mask,
@@ -542,7 +542,7 @@ def prepare_layer2_data(
         name="selection_active_final_day",
     )
 
-    return PreparedLayer2Data(
+    return PreparedWindowData(
         train_dataset=train_dataset,
         selection_dataset=selection_dataset,
         active_selection_dataset=active_selection_dataset,

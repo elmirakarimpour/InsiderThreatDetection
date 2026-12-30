@@ -113,7 +113,7 @@ class Decoder(nn.Module):
         return self.head(decoded)
 
 
-class Layer2BiLSTMAutoencoder(nn.Module):
+class TemporalAutoencoder(nn.Module):
     """Frozen Layer 2 BiLSTM autoencoder.
 
     Forward returns ``(reconstruction, latent)`` with shapes
@@ -191,9 +191,9 @@ class Layer2BiLSTMAutoencoder(nn.Module):
         }
 
 
-def save_layer2_checkpoint(
+def save_autoencoder_checkpoint(
     path: str | Path,
-    model: Layer2BiLSTMAutoencoder,
+    model: TemporalAutoencoder,
     *,
     epoch: int,
     seed: int,
@@ -235,11 +235,11 @@ def save_layer2_checkpoint(
     return target
 
 
-def load_layer2_checkpoint(
+def load_autoencoder_checkpoint(
     path: str | Path,
     *,
     map_location: str | torch.device = "cpu",
-) -> tuple[Layer2BiLSTMAutoencoder, dict[str, Any]]:
+) -> tuple[TemporalAutoencoder, dict[str, Any]]:
     """Load a Layer 2 checkpoint and restore the model with strict key matching."""
     checkpoint_path = Path(path)
     if not checkpoint_path.is_file():
@@ -270,7 +270,7 @@ def load_layer2_checkpoint(
     unknown = set(model_config) - allowed
     if unknown:
         raise ValueError(f"Unapproved model_config keys: {sorted(unknown)}")
-    model = Layer2BiLSTMAutoencoder(**model_config)
+    model = TemporalAutoencoder(**model_config)
     state_dict = payload.get("model_state_dict")
     if not isinstance(state_dict, dict):
         raise ValueError("Checkpoint model_state_dict is missing.")

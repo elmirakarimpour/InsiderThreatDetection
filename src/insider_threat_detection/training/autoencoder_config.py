@@ -11,7 +11,7 @@ import yaml
 from ..data.preprocessing import compute_layer2_schema_hash
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_LAYER2_CONFIG_PATH = "configs/layer2.yaml"
+DEFAULT_AUTOENCODER_CONFIG_PATH = "configs/temporal_autoencoder.yaml"
 
 EXPECTED_GROUP_COUNTS: dict[str, int] = {
     "general": 7,
@@ -43,7 +43,7 @@ class FeatureGroupSpec:
 
 
 @dataclass(frozen=True)
-class Layer2Config:
+class AutoencoderConfig:
     root: Path
     path: Path
     sha256: str
@@ -696,7 +696,7 @@ def _validate_acceptance(
     )
 
 
-def validate_layer2_config_document(
+def validate_autoencoder_config_document(
     document: dict[str, Any],
     contract: dict[str, Any],
 ) -> tuple[
@@ -883,12 +883,12 @@ def validate_layer2_config_document(
     return feature_columns, context, groups, group_indices, context_indices
 
 
-def load_layer2_config(
-    config_path: str | Path = DEFAULT_LAYER2_CONFIG_PATH,
+def load_autoencoder_config(
+    config_path: str | Path = DEFAULT_AUTOENCODER_CONFIG_PATH,
     *,
     root: str | Path | None = None,
     contract_path: str | Path | None = None,
-) -> Layer2Config:
+) -> AutoencoderConfig:
     """Load and strictly validate the frozen Layer 2 YAML configuration."""
     base = Path(root).resolve() if root is not None else PROJECT_ROOT
     path = Path(config_path)
@@ -924,9 +924,9 @@ def load_layer2_config(
         groups,
         group_indices,
         context_indices,
-    ) = validate_layer2_config_document(document, contract)
+    ) = validate_autoencoder_config_document(document, contract)
 
-    return Layer2Config(
+    return AutoencoderConfig(
         root=base,
         path=path,
         sha256=sha256_file(path),
@@ -941,8 +941,8 @@ def load_layer2_config(
     )
 
 
-def validate_layer2_v2_reports(
-    config: Layer2Config,
+def validate_preprocessing_reports(
+    config: AutoencoderConfig,
     *,
     root: str | Path | None = None,
 ) -> dict[str, Any]:

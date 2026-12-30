@@ -14,38 +14,38 @@ import pytest
 import torch
 from torch import nn
 
-from insider_threat_detection.models.layer2_bilstm_autoencoder import (
+from insider_threat_detection.models.temporal_autoencoder import (
     Decoder,
     Encoder,
-    Layer2BiLSTMAutoencoder,
-    load_layer2_checkpoint,
-    save_layer2_checkpoint,
+    TemporalAutoencoder,
+    load_autoencoder_checkpoint,
+    save_autoencoder_checkpoint,
 )
-from insider_threat_detection.training import layer2_data
-from insider_threat_detection.training.layer2_config import (
-    Layer2Config,
-    load_layer2_config,
-    validate_layer2_config_document,
+from insider_threat_detection.data import window_dataset
+from insider_threat_detection.training.autoencoder_config import (
+    AutoencoderConfig,
+    load_autoencoder_config,
+    validate_autoencoder_config_document,
 )
-from insider_threat_detection.training.layer2_data import (
+from insider_threat_detection.data.window_dataset import (
     DAY_MASK_ACTIVE,
     DAY_MASK_INACTIVE,
     DAY_MASK_INVALID,
-    Layer2SequenceDataset,
-    PreparedLayer2Data,
+    WindowDataset,
+    PreparedWindowData,
     load_selection_metadata,
     load_split_metadata,
     sequence_split_paths,
-    verify_layer2_artifact_hashes,
+    verify_preprocessing_artifact_hashes,
 )
-from insider_threat_detection.training.layer2_losses import (
+from insider_threat_detection.losses.reconstruction import (
     SCORE_1_LIMITATION,
     group_balanced_huber_loss,
     group_balanced_huber_weighted_terms,
     score1_from_reconstruction,
     seven_day_weighted_diagnostic,
 )
-from insider_threat_detection.training.layer2_pipeline import (
+from insider_threat_detection.training.pretrain_autoencoder import (
     SeedAcceptanceEvidence,
     _write_summary_markdown,
     build_score1_frame,
@@ -59,7 +59,7 @@ from insider_threat_detection.training.layer2_pipeline import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = load_layer2_config(ROOT / "configs/layer2.yaml", root=ROOT)
+CONFIG = load_autoencoder_config(ROOT / "configs/temporal_autoencoder.yaml", root=ROOT)
 
 
 def _huber(value: float, delta: float = 1.0) -> float:
@@ -95,8 +95,8 @@ def _write_npy_split(
 
 def _make_tiny_prepared_data(
     tmp_path: Path,
-    config: Layer2Config,
-) -> PreparedLayer2Data:
+    config: AutoencoderConfig,
+) -> PreparedWindowData:
     rng = np.random.default_rng(1234)
     train_features = rng.normal(size=(48, 115)).astype(np.float32)
     train_indices = np.stack([np.arange(i, i + 7) for i in range(10)]).astype(np.int64)
@@ -141,7 +141,7 @@ def _make_tiny_prepared_data(
             "end_day_has_observed_events": selection_final_codes == DAY_MASK_ACTIVE,
         }
     )
-    train_dataset = Layer2SequenceDataset(
+    train_dataset = WindowDataset(
         tmp_path / "train" / "features.npy",
         tmp_path / "train" / "window_indices.npy",
         tmp_path / "train" / "day_mask.npy",
@@ -149,7 +149,7 @@ def _make_tiny_prepared_data(
         sequence_length=config.sequence_length,
         name="train",
     )
-    selection_dataset = Layer2SequenceDataset(
+    selection_dataset = WindowDataset(
         tmp_path / "validation" / "features.npy",
         tmp_path / "validation" / "window_indices.npy",
         tmp_path / "validation" / "day_mask.npy",
@@ -159,7 +159,7 @@ def _make_tiny_prepared_data(
         name="selection",
     )
     active_local_positions = np.flatnonzero(selection_final_codes == DAY_MASK_ACTIVE)
-    active_dataset = Layer2SequenceDataset(
+    active_dataset = WindowDataset(
         tmp_path / "validation" / "features.npy",
         tmp_path / "validation" / "window_indices.npy",
         tmp_path / "validation" / "day_mask.npy",
@@ -174,7 +174,7 @@ def _make_tiny_prepared_data(
         "inactive_final_day_window_count": int((selection_final_codes == DAY_MASK_INACTIVE).sum()),
         "invalid_final_day_window_count": int((selection_final_codes == DAY_MASK_INVALID).sum()),
     }
-    return PreparedLayer2Data(
+    return PreparedWindowData(
         train_dataset=train_dataset,
         selection_dataset=selection_dataset,
         active_selection_dataset=active_dataset,
@@ -237,7 +237,7 @@ def test_decoder_repeats_latent_with_day_embedding_and_returns_7_by_115():
 
 def test_full_model_forward_shapes_and_exact_architecture_only():
     torch.manual_seed(2)
-    model = Layer2BiLSTMAutoencoder()
+    model = TemporalAutoencoder()
     inputs = torch.randn(2, 7, 115)
     reconstruction, latent = model(inputs)
     assert reconstruction.shape == (2, 7, 115)
@@ -264,7 +264,7 @@ def test_full_model_forward_shapes_and_exact_architecture_only():
 
 
 def test_config_has_exact_seven_groups_covering_112_and_three_context_features():
-    config = load_layer2_config(ROOT / "configs/layer2.yaml", root=ROOT)
+    config = load_autoencoder_config(ROOT / "configs/temporal_autoencoder.yaml", root=ROOT)
     expected_counts = {
         "general": 7,
         "hourly_pattern": 12,
@@ -323,7 +323,7 @@ def test_config_validation_rejects_wrong_counts_partition_context_order_or_names
 
     for document in variants:
         with pytest.raises(ValueError):
-            validate_layer2_config_document(document, contract)
+            validate_autoencoder_config_document(document, contract)
 
 
 def test_context_features_excluded_from_loss_and_score1_and_gradients():
@@ -592,7 +592,7 @@ def test_memmap_batch_preserves_exact_indices_masks_and_dtypes(tmp_path):
     )
     _write_npy_split(tmp_path / "split", features, indices, masks)
 
-    dataset = Layer2SequenceDataset(
+    dataset = WindowDataset(
         tmp_path / "split" / "features.npy",
         tmp_path / "split" / "window_indices.npy",
         tmp_path / "split" / "day_mask.npy",
@@ -649,7 +649,7 @@ def test_dataset_validation_rejects_bad_shapes_dtypes_masks_and_nonfinite_values
         case_dir = tmp_path / f"case_{case_number}"
         _write_npy_split(case_dir, case_features, case_indices, case_masks)
         with pytest.raises(ValueError):
-            Layer2SequenceDataset(
+            WindowDataset(
                 case_dir / "features.npy",
                 case_dir / "window_indices.npy",
                 case_dir / "day_mask.npy",
@@ -663,7 +663,7 @@ def test_selection_subset_does_not_inspect_unreferenced_feature_rows(tmp_path):
     indices = np.stack([np.arange(i, i + 7) for i in range(8)]).astype(np.int64)
     masks = np.full((8, 7), DAY_MASK_ACTIVE, dtype=np.uint8)
     _write_npy_split(tmp_path / "validation", features, indices, masks)
-    dataset = Layer2SequenceDataset(
+    dataset = WindowDataset(
         tmp_path / "validation" / "features.npy",
         tmp_path / "validation" / "window_indices.npy",
         tmp_path / "validation" / "day_mask.npy",
@@ -679,7 +679,7 @@ def test_one_batch_overfit_reduces_frozen_loss():
     torch.manual_seed(7)
     np.random.seed(7)
     torch.use_deterministic_algorithms(True)
-    model = Layer2BiLSTMAutoencoder()
+    model = TemporalAutoencoder()
     inputs = torch.randn(4, 7, 115)
     mask = torch.full((4, 7), DAY_MASK_ACTIVE, dtype=torch.uint8)
     mask[0, 0] = DAY_MASK_INACTIVE
@@ -714,13 +714,13 @@ def test_one_batch_overfit_reduces_frozen_loss():
 
 def test_checkpoint_save_load_identical_outputs_and_refuses_overwrite(tmp_path):
     torch.manual_seed(11)
-    model = Layer2BiLSTMAutoencoder()
+    model = TemporalAutoencoder()
     model.eval()
     inputs = torch.randn(3, 7, 115)
     with torch.no_grad():
         reconstruction, latent = model(inputs)
     checkpoint_path = tmp_path / "best_checkpoint.pt"
-    save_layer2_checkpoint(
+    save_autoencoder_checkpoint(
         checkpoint_path,
         model,
         epoch=4,
@@ -728,7 +728,7 @@ def test_checkpoint_save_load_identical_outputs_and_refuses_overwrite(tmp_path):
         run_id="checkpoint-test",
         metadata={"note": "test"},
     )
-    restored, payload = load_layer2_checkpoint(checkpoint_path, map_location="cpu")
+    restored, payload = load_autoencoder_checkpoint(checkpoint_path, map_location="cpu")
     restored.eval()
     with torch.no_grad():
         restored_reconstruction, restored_latent = restored(inputs)
@@ -739,14 +739,14 @@ def test_checkpoint_save_load_identical_outputs_and_refuses_overwrite(tmp_path):
     assert payload["run_id"] == "checkpoint-test"
     assert payload["checkpoint_format_version"] == "layer2_bilstm_autoencoder_checkpoint_v1"
     with pytest.raises(FileExistsError):
-        save_layer2_checkpoint(
+        save_autoencoder_checkpoint(
             checkpoint_path,
             model,
             epoch=5,
             seed=42,
             run_id="checkpoint-test",
         )
-    save_layer2_checkpoint(
+    save_autoencoder_checkpoint(
         checkpoint_path,
         model,
         epoch=5,
@@ -754,24 +754,24 @@ def test_checkpoint_save_load_identical_outputs_and_refuses_overwrite(tmp_path):
         run_id="checkpoint-test",
         overwrite=True,
     )
-    _, overwritten_payload = load_layer2_checkpoint(checkpoint_path, map_location="cpu")
+    _, overwritten_payload = load_autoencoder_checkpoint(checkpoint_path, map_location="cpu")
     assert overwritten_payload["epoch"] == 5
 
 
 def test_deterministic_frozen_checkpoint_inference_repeats_identically(tmp_path):
     torch.manual_seed(21)
-    model = Layer2BiLSTMAutoencoder()
+    model = TemporalAutoencoder()
     model.eval()
     checkpoint_path = tmp_path / "frozen.pt"
-    save_layer2_checkpoint(
+    save_autoencoder_checkpoint(
         checkpoint_path,
         model,
         epoch=2,
         seed=43,
         run_id="deterministic-inference",
     )
-    model_a, _ = load_layer2_checkpoint(checkpoint_path, map_location="cpu")
-    model_b, _ = load_layer2_checkpoint(checkpoint_path, map_location="cpu")
+    model_a, _ = load_autoencoder_checkpoint(checkpoint_path, map_location="cpu")
+    model_b, _ = load_autoencoder_checkpoint(checkpoint_path, map_location="cpu")
     model_a.eval()
     model_b.eval()
     inputs = torch.randn(5, 7, 115)
@@ -788,7 +788,7 @@ def test_deterministic_frozen_checkpoint_inference_repeats_identically(tmp_path)
 def test_model_loss_score_and_training_interfaces_need_no_labels_or_answers():
     forbidden = ("label", "answer", "attack", "ground_truth")
     for function in (
-        Layer2BiLSTMAutoencoder.forward,
+        TemporalAutoencoder.forward,
         Encoder.forward,
         Decoder.forward,
         group_balanced_huber_loss,
@@ -801,7 +801,7 @@ def test_model_loss_score_and_training_interfaces_need_no_labels_or_answers():
         for token in forbidden:
             assert token not in parameter_names
     torch.manual_seed(0)
-    model = Layer2BiLSTMAutoencoder()
+    model = TemporalAutoencoder()
     inputs = torch.randn(2, 7, 115)
     mask = torch.full((2, 7), DAY_MASK_ACTIVE, dtype=torch.uint8)
     reconstruction, latent = model(inputs)
@@ -825,13 +825,13 @@ def test_future_data_does_not_change_earlier_scores(tmp_path):
     modified_features[7:] += 25.0
     _write_npy_split(tmp_path / "modified", modified_features, indices, masks)
 
-    original_dataset = Layer2SequenceDataset(
+    original_dataset = WindowDataset(
         tmp_path / "original" / "features.npy",
         tmp_path / "original" / "window_indices.npy",
         tmp_path / "original" / "day_mask.npy",
         name="original",
     )
-    modified_dataset = Layer2SequenceDataset(
+    modified_dataset = WindowDataset(
         tmp_path / "modified" / "features.npy",
         tmp_path / "modified" / "window_indices.npy",
         tmp_path / "modified" / "day_mask.npy",
@@ -839,7 +839,7 @@ def test_future_data_does_not_change_earlier_scores(tmp_path):
     )
     torch.manual_seed(5)
     torch.use_deterministic_algorithms(True)
-    model = Layer2BiLSTMAutoencoder().eval()
+    model = TemporalAutoencoder().eval()
     first_original = original_dataset[0]
     first_modified = modified_dataset[0]
     with torch.no_grad():
@@ -889,7 +889,7 @@ def test_no_test_loading_during_training_or_selection_paths(tmp_path):
     # Deliberately absent and wrong-hashed: touching Test would fail the call.
     hashes[relative_test] = "0" * 64
 
-    verified = verify_layer2_artifact_hashes(
+    verified = verify_preprocessing_artifact_hashes(
         CONFIG,
         root=tmp_path,
         artifact_hashes=hashes,
@@ -1004,7 +1004,7 @@ def test_seed_run_outputs_required_artifacts_and_restores_best_checkpoint(tmp_pa
     assert len(unavailable) == 3
     assert unavailable["score1"].isna().all()
 
-    restored_model, payload = load_layer2_checkpoint(seed_dir / "best_checkpoint.pt")
+    restored_model, payload = load_autoencoder_checkpoint(seed_dir / "best_checkpoint.pt")
     assert payload["seed"] == 42
     restored_model.eval()
     batch = data.selection_dataset.__getitems__([0])[0]
