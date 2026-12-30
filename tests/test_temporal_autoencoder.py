@@ -326,6 +326,25 @@ def test_config_validation_rejects_wrong_counts_partition_context_order_or_names
             validate_autoencoder_config_document(document, contract)
 
 
+def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_version():
+    assert CONFIG.raw["contract"]["contract_file_version"] == "1.2.0"
+    assert CONFIG.contract["contract_version"] == "1.3.0"
+    assert (
+        CONFIG.contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
+        == "1.2.0"
+    )
+
+    unsupported = copy.deepcopy(CONFIG.raw)
+    unsupported["contract"]["contract_file_version"] = "1.1.0"
+    with pytest.raises(ValueError, match="contract.contract_file_version"):
+        validate_autoencoder_config_document(unsupported, CONFIG.contract)
+
+    mismatched_lineage = copy.deepcopy(CONFIG.contract)
+    mismatched_lineage["contract_lineage"]["previous_version"] = "1.1.0"
+    with pytest.raises(ValueError, match="contract_lineage.previous_version"):
+        validate_autoencoder_config_document(CONFIG.raw, mismatched_lineage)
+
+
 def test_context_features_excluded_from_loss_and_score1_and_gradients():
     torch.manual_seed(3)
     reconstruction = torch.randn(2, 7, 115, requires_grad=True)

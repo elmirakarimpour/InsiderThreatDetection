@@ -125,6 +125,36 @@ def _require_equal(actual: Any, expected: Any, description: str) -> None:
         )
 
 
+def _validate_frozen_contract_file_version(
+    contract_section: dict[str, Any],
+    contract: dict[str, Any],
+) -> None:
+    """Accept the current contract version or its pinned historical Layer 2 version."""
+    frozen_version = contract_section.get("contract_file_version")
+    current_version = contract.get("contract_version")
+    allowed_versions = {current_version}
+    lineage = contract.get("contract_lineage")
+    if isinstance(lineage, dict):
+        historical_version = lineage.get("frozen_layer2_config_contract_file_version")
+        if historical_version is not None:
+            _require_equal(
+                lineage.get("previous_version"),
+                historical_version,
+                "contract_lineage.previous_version",
+            )
+            _require_equal(
+                lineage.get("frozen_layer2_config_path"),
+                DEFAULT_AUTOENCODER_CONFIG_PATH,
+                "contract_lineage.frozen_layer2_config_path",
+            )
+            allowed_versions.add(historical_version)
+    if frozen_version not in allowed_versions:
+        raise ValueError(
+            "Layer 2 configuration mismatch for contract.contract_file_version: "
+            f"expected one of {sorted(allowed_versions)!r}, got {frozen_version!r}."
+        )
+
+
 def validate_feature_schema(
     input_section: dict[str, Any],
     contract: dict[str, Any],
@@ -731,11 +761,7 @@ def validate_autoencoder_config_document(
         contract["layer2"]["contract_version"],
         "contract.frozen_contract_version",
     )
-    _require_equal(
-        contract_section.get("contract_file_version"),
-        contract.get("contract_version"),
-        "contract.contract_file_version",
-    )
+    _validate_frozen_contract_file_version(contract_section, contract)
 
     preprocessing = document.get("preprocessing", {})
     frozen_preprocessing = contract["layer2"]["input_preprocessing"]
