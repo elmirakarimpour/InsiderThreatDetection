@@ -1,0 +1,385 @@
+# IDEC downstream configuration for research-design review only.
+# Execution is BLOCKED until every PENDING_APPROVAL decision is approved.
+# No PCA fitting, K-means, IDEC training, clustering, contrastive training,
+# score fusion, threshold selection, or final evaluation is authorized here.
+idec_config_version: "idec_r52_v1"
+status: "BLOCKED"
+approval_status: "PENDING_APPROVAL"
+experiment_name: "idec_personalized_cluster_drift"
+execution_scope: "configuration_and_contract_only"
+block_reason: "Unsupported scientific choices remain PENDING_APPROVAL; K-means and IDEC training are blocked until all required decisions are approved."
+implementation_allowed: false
+blocked_steps:
+  - "pca_fitting"
+  - "kmeans"
+  - "idec_training"
+  - "score_2_implementation"
+  - "contrastive_training"
+  - "score_fusion"
+  - "threshold_selection"
+  - "final_evaluation"
+
+contract:
+  path: "configs/experiment_contract.yaml"
+  contract_version: "1.3.0"
+  idec_section: "idec"
+  layer2_section: "layer2"
+  layer2_contract_version: "layer2_frozen_v1"
+
+layer2_dependency:
+  config_path: "configs/temporal_autoencoder.yaml"
+  config_sha256: "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
+  historical_contract_sha256: "47b97e107dc9bc0b9ed0261acb8327efe5e01ecaabae7ea72bc275aea05ee921"
+  feature_order_hash: "6c7f650ed3bea1dbedb2607a244849900c6717d5e6374e77969389c31fe2f95b"
+  freeze_tag: "temporal-autoencoder-frozen"
+  historical_run_directory: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z"
+
+input:
+  input_shape: ["B", 7, 115]
+  sequence_length_days: 7
+  input_feature_count: 115
+  behavioral_feature_count: 112
+  context_feature_count: 3
+  latent_dimension: 32
+  context_features:
+    - "is_weekend"
+    - "day_of_week_sin"
+    - "day_of_week_cos"
+  context_features_are_input_only: true
+  context_features_excluded_from_loss: true
+  context_features_excluded_from_score_1: true
+  user_id_input: false
+  labels_input: false
+  user_id_policy: "User IDs are allowed only for chronological grouping/history construction and contrastive pair sampling; never as model inputs or learned identity embeddings."
+  label_policy: "Labels and answers are inaccessible to all training, scoring, clustering, and model-selection code; labels are permitted only under evaluation/ after the complete final freeze."
+
+checkpoints:
+  all_five_used_independently: true
+  never_select_single_checkpoint: true
+  checkpoint_format_version: "layer2_bilstm_autoencoder_checkpoint_v1"
+  model_class: "TemporalAutoencoder"
+  seeds: [42, 43, 44, 45, 46]
+  entries:
+    - seed: 42
+      path: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z/seed_42/best_checkpoint.pt"
+      sha256: "c4c5c490e69dc83970404095a6d7d766a6cd9b8848a71e6856a28b6d596d2f0b"
+    - seed: 43
+      path: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z/seed_43/best_checkpoint.pt"
+      sha256: "50305412c3c2b81820966f5de2b3a0d7b88c7a9be15cca369cac1b1ffa6285bb"
+    - seed: 44
+      path: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z/seed_44/best_checkpoint.pt"
+      sha256: "7ec3480650fa2ef7f4640f56a64c2245374dcc931e63908f8742d3849488fff5"
+    - seed: 45
+      path: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z/seed_45/best_checkpoint.pt"
+      sha256: "d8dde755412a6e6780c4d9bee5446617775ae9a3a43abddff95fb24fa74b7892"
+    - seed: 46
+      path: "data/processed/layer2_bilstm_autoencoder/20261230T070334Z/seed_46/best_checkpoint.pt"
+      sha256: "1f10b59cf89be7f448252a84f252144abe7f026540fd049ea613270d1bffd6ed"
+
+downstream_seed: 42
+downstream_seed_policy:
+  value: 42
+  role: "Downstream stochastic seed only; does not select checkpoint 42."
+  selects_checkpoint: false
+  applies_to: "Every one of the five independent checkpoints 42-46; all are evaluated and reported."
+
+pca_projection:
+  method: "PCA"
+  input_dimension: 32
+  output_dimension: 16
+  fit_split: "train"
+  fit_scope: "per_checkpoint_train_latents_only"
+  per_checkpoint_independent_fit: true
+  fit_data: "Encoder latents from each frozen checkpoint on Train windows only."
+  transform_scope: ["train", "selection", "calibration", "threshold"]
+  test_use: "Only post-freeze evaluation inference; never fitting or selection."
+  scaling_before_pca: "PENDING_APPROVAL"
+  whitening: "PENDING_APPROVAL"
+  solver: "PENDING_APPROVAL"
+  random_state_rule: "PENDING_APPROVAL"
+  no_fit_on_validation_calibration_threshold_or_test: true
+  forbidden:
+    - "fitting on Selection, Calibration, Threshold, or Test"
+    - "pooling latents across checkpoints for one PCA fit"
+    - "using labels or user_id as PCA input"
+
+candidate_k: [5, 8, 10, 15]
+
+stability_ari:
+  metric: "adjusted_rand_score"
+  compares: "independent unsupervised clustering partitions only"
+  label_based_ari_allowed_for_selection: false
+  label_based_ari_allowed_stage: "post-hoc evaluation/ only after complete final freeze"
+  label_based_ari_cannot_influence_k: true
+  partition_source: "PENDING_APPROVAL"
+  number_of_partitions: "PENDING_APPROVAL"
+  sampling_protocol: "PENDING_APPROVAL"
+  restart_protocol: "PENDING_APPROVAL"
+  stability_threshold: "PENDING_APPROVAL"
+
+k_selection:
+  default_rule: "Strongest pre-registered label-free stability subject to cluster viability; deterministic ties resolve to the smaller K."
+  primary_criterion: "Pairwise label-free stability ARI between independent unsupervised clustering partitions only."
+  kmeans_status: "BLOCKED"
+  kmeans_restart_count: "PENDING_APPROVAL"
+  kmeans_initialization: "PENDING_APPROVAL"
+  kmeans_sampling_rule: "PENDING_APPROVAL"
+  minimum_cluster_size: "PENDING_APPROVAL"
+  very_small_cluster_definition: "PENDING_APPROVAL"
+  tie_breaker: "smaller K"
+  unsupported_values_not_invented:
+    - "restart count"
+    - "stability threshold"
+    - "minimum cluster sizes"
+    - "sampling rules"
+    - "acceptance values"
+
+cluster_diagnostics:
+  pre_registered_for_every_candidate_k: true
+  report_per_checkpoint_and_aggregate: true
+  required_metrics:
+    - "cluster_counts"
+    - "cluster_percentages"
+    - "smallest_cluster_size"
+    - "largest_cluster_size"
+    - "mean_cluster_size"
+    - "cluster_size_distribution"
+    - "empty_cluster_count"
+    - "singleton_cluster_count"
+    - "very_small_cluster_count"
+    - "imbalance"
+  imbalance_reporting: "Report largest-to-smallest cluster-size ratio and maximum cluster share; acceptance threshold is PENDING_APPROVAL."
+  empty_clusters_valid: false
+  empty_clusters_invalidate_candidate_k: true
+  singleton_clusters_reported_separately: true
+  very_small_clusters_reported_separately: true
+  minimum_acceptable_cluster_size: "PENDING_APPROVAL"
+  very_small_cluster_threshold: "PENDING_APPROVAL"
+  imbalance_acceptance_threshold: "PENDING_APPROVAL"
+
+loss:
+  total_equation: "L_total = L_rec + 0.1 * L_KL"
+  l_rec: "Frozen Layer 2 group-balanced Huber reconstruction loss with frozen day-mask weights and context features excluded."
+  l_kl: "IDEC Student-t soft assignment versus sharpened target KL divergence."
+  kl_coefficient: 0.1
+  kl_coefficient_explicit: true
+  student_t_alpha: "PENDING_APPROVAL"
+  clustering_representation_and_pca_gradient_flow: "PENDING_APPROVAL"
+
+training:
+  status: "BLOCKED"
+  fit_split: "train"
+  allowed_selection_split: "validation_subperiods.selection"
+  forbidden_selection_splits: ["calibration", "threshold", "test"]
+  optimizer: "PENDING_APPROVAL"
+  learning_rate: "PENDING_APPROVAL"
+  weight_decay: "PENDING_APPROVAL"
+  batch_size: "PENDING_APPROVAL"
+  max_epochs: "PENDING_APPROVAL"
+  early_stopping_patience: "PENDING_APPROVAL"
+  early_stopping_metric: "PENDING_APPROVAL"
+  gradient_clip_norm: "PENDING_APPROVAL"
+  target_update_interval: "PENDING_APPROVAL"
+  initialization_from_layer2_checkpoint: "PENDING_APPROVAL"
+  trainable_parameters: "PENDING_APPROVAL"
+
+missing_data_rules:
+  day_mask_codes:
+    0: "invalid_or_unavailable_position"
+    1: "observed_zero_activity_day"
+    2: "observed_active_day"
+  invalid_or_unavailable_positions: "Weight 0.0 in the frozen reconstruction loss; never converted to zero-activity or imputed."
+  observed_zero_activity_days: "Retained in sequences with frozen reconstruction weight 0.25; never dropped or relabelled active."
+  observed_active_days: "Frozen reconstruction weight 1.0."
+  score_1_unavailable_final_day: "NaN with available=False; never zero-filled."
+  clustering_or_score_unavailable_on_missing_or_nonfinite_required_input: "NaN with available=False; never zero-filled."
+  no_zero_fill: true
+  no_silent_row_drop: true
+
+split_restrictions:
+  fit_splits: ["train"]
+  selection_block: "validation_subperiods.selection"
+  selection_window_end_start: "2010-11-14"
+  selection_window_end_end: "2010-12-17"
+  calibration_block: "validation_subperiods.calibration"
+  calibration_window_end_start: "2010-12-24"
+  calibration_window_end_end: "2011-01-21"
+  threshold_block: "validation_subperiods.threshold"
+  threshold_window_end_start: "2011-01-28"
+  threshold_window_end_end: "2011-02-18"
+  embargo_between_blocks_days: 6
+  test_split: "sealed"
+  fitting_or_selection_on_calibration_threshold_or_test: false
+  test_artifact_loading_during_training_or_selection: false
+  labels_and_answers_access_during_unsupervised_development: false
+  labels_allowed_only_in_evaluation_after_complete_final_freeze: true
+  windows_cross_split_boundaries: false
+  windows_bridge_missing_calendar_days: false
+
+reporting_and_aggregation:
+  report_every_checkpoint_seed: true
+  never_select_single_checkpoint: true
+  per_seed_metrics_and_diagnostics: true
+  aggregate_metrics:
+    - "arithmetic_mean"
+    - "sample_std_ddof_1"
+    - "min"
+    - "max"
+  sample_std_ddof: 1
+  missing_or_unavailable_diagnostic_policy: "Report explicitly as unavailable/NaN; never silently drop a checkpoint, seed, K, or row."
+
+score_2_proposed:
+  status: "PROPOSED_NOT_IMPLEMENTED"
+  implementation_allowed: false
+  score_label: "Score 2"
+  name: "Personalized Cluster-Assignment Drift"
+  definition: "Jensen-Shannon divergence between the current window's soft cluster assignment and the user's own causal historical mean assignment."
+  current_assignment: "q_{u,t} from frozen checkpoint, frozen PCA projection, and frozen cluster centers for window ending at t."
+  historical_reference:
+    offsets_days: [7, 14, 21, 28]
+    maximum_reference_windows: 4
+    minimum_reference_windows: 2
+    non_overlapping_windows: true
+    latest_end_date_rule: "<= t-7"
+    no_future_or_current_windows: true
+    no_backfill: true
+    frozen_parameters_during_validation_and_test: true
+  normalization_rule: "Validate each soft assignment as finite, non-negative, and already summing to 1; historical reference is its arithmetic mean over valid non-overlapping windows; do not renormalize after validation; violations yield NaN with available=False."
+  jsd_log_base: "PENDING_APPROVAL"
+  missing_history_rule: "Fewer than 2 valid non-overlapping historical windows yields NaN with available=False; never backfill from future or overlapping windows."
+  incomplete_history_rule: "An incomplete scheduled reference set with fewer than 2 valid windows yields NaN with available=False."
+  zero_activity_policy: "PENDING_APPROVAL"
+  zero_activity_safe_default: "Inactive or invalid final day is ineligible (NaN, available=False); zero-activity days are never silently relabelled active or zero-filled."
+  unavailable_representation: "NaN with available=False; never zero-filled and never silently dropped."
+  label_usage: "Forbidden."
+  module_design_only: "src/insider_threat_detection/scoring/assignment_drift.py"
+
+downstream_design_only:
+  contrastive_history_mismatch:
+    status: "DESIGN_ONLY_NOT_IMPLEMENTED"
+    implementation_allowed: false
+    modules:
+      - "src/insider_threat_detection/losses/contrastive.py"
+      - "src/insider_threat_detection/scoring/history_mismatch.py"
+    pending_approval:
+      - "augmentations"
+      - "pair_construction"
+      - "batch_rules"
+      - "loss_and_temperature"
+      - "gradient_flow"
+      - "latent_interaction"
+      - "reproducibility"
+      - "reclustering"
+      - "score_3_formula_and_availability"
+    user_id_policy: "Allowed only for chronological grouping/history construction and contrastive pair sampling; never model inputs or learned identity embeddings."
+    label_policy: "Labels and answers forbidden; label-based evaluation only post-hoc after complete final freeze."
+  score_fusion:
+    status: "DESIGN_ONLY_NOT_IMPLEMENTED"
+    implementation_allowed: false
+    modules:
+      - "src/insider_threat_detection/scoring/fusion.py"
+      - "src/insider_threat_detection/evaluation/"
+    chronological_blocks:
+      selection: "validation_subperiods.selection"
+      calibration: "validation_subperiods.calibration"
+      threshold: "validation_subperiods.threshold"
+      dedicated_calibration_block_exists: true
+      dedicated_threshold_block_exists: true
+      invent_or_alter_splits_allowed: false
+    zero_fill_allowed: false
+    missing_score_policy: "PENDING_APPROVAL"
+    proposed_not_approved:
+      - "missing-score weight renormalization"
+      - "equal-weight mean"
+    unavailable_representation: "NaN with available=False"
+    alert_budget_status: "PENDING_AUTHORITATIVE_ALERT_BUDGET"
+    explicit_alert_budget: null
+    threshold_tuning_allowed: false
+    labels_allowed_only_after_complete_final_freeze: true
+
+reproducibility:
+  downstream_seed: 42
+  downstream_seed_selects_checkpoint: false
+  record_config_and_checkpoint_hashes: true
+  record_environment: true
+  output_root_requires_fresh_run_directory: true
+  overwrite_existing_artifacts: false
+  deterministic_mode: "PENDING_APPROVAL"
+  pca_random_state_rule: "PENDING_APPROVAL"
+  kmeans_random_state_rule: "PENDING_APPROVAL"
+  software_versions_at_config_preparation:
+    python: "3.14.4"
+    torch: "2.15.0+cu132"
+    numpy: "2.5.5"
+    pandas: "3.1.1"
+    scikit_learn: "1.9.1"
+    pyyaml: "6.0.4"
+
+acceptance_criteria:
+  status: "PENDING_APPROVAL"
+  structural_requirements:
+    all_five_checkpoints_evaluated_independently: true
+    per_seed_plus_arithmetic_mean_sample_std_ddof1_min_max_and_diagnostics: true
+    empty_clusters_invalid: true
+    singleton_and_very_small_clusters_reported_separately: true
+    label_isolation_and_test_sealing_verified: true
+  values_pending_approval:
+    stability_ari_minimum: "PENDING_APPROVAL"
+    minimum_acceptable_cluster_size: "PENDING_APPROVAL"
+    very_small_cluster_threshold: "PENDING_APPROVAL"
+    cluster_imbalance_limit: "PENDING_APPROVAL"
+    cluster_viability_criteria: "PENDING_APPROVAL"
+    overall_acceptance: "PENDING_APPROVAL"
+
+pending_decisions:
+  pca:
+    - "scaling_before_pca: PENDING_APPROVAL"
+    - "whitening: PENDING_APPROVAL"
+    - "solver: PENDING_APPROVAL"
+    - "random_state_rule: PENDING_APPROVAL"
+  kmeans_and_stability:
+    - "kmeans_restart_count: PENDING_APPROVAL"
+    - "kmeans_initialization: PENDING_APPROVAL"
+    - "kmeans_sampling_rule: PENDING_APPROVAL"
+    - "stability_partition_source: PENDING_APPROVAL"
+    - "stability_partition_count: PENDING_APPROVAL"
+    - "stability_sampling_protocol: PENDING_APPROVAL"
+    - "stability_threshold: PENDING_APPROVAL"
+  cluster_diagnostics:
+    - "minimum_acceptable_cluster_size: PENDING_APPROVAL"
+    - "very_small_cluster_threshold: PENDING_APPROVAL"
+    - "imbalance_acceptance_threshold: PENDING_APPROVAL"
+  idec_training:
+    - "optimizer: PENDING_APPROVAL"
+    - "learning_rate: PENDING_APPROVAL"
+    - "weight_decay: PENDING_APPROVAL"
+    - "batch_size: PENDING_APPROVAL"
+    - "max_epochs: PENDING_APPROVAL"
+    - "early_stopping_patience: PENDING_APPROVAL"
+    - "early_stopping_metric: PENDING_APPROVAL"
+    - "gradient_clip_norm: PENDING_APPROVAL"
+    - "target_update_interval: PENDING_APPROVAL"
+    - "initialization_from_layer2_checkpoint: PENDING_APPROVAL"
+    - "trainable_parameters: PENDING_APPROVAL"
+    - "student_t_alpha: PENDING_APPROVAL"
+    - "clustering_representation_and_pca_gradient_flow: PENDING_APPROVAL"
+    - "deterministic_mode: PENDING_APPROVAL"
+  score_2:
+    - "jsd_log_base: PENDING_APPROVAL"
+    - "zero_activity_policy: PENDING_APPROVAL"
+  contrastive_history_mismatch:
+    - "augmentations: PENDING_APPROVAL"
+    - "pair_construction: PENDING_APPROVAL"
+    - "batch_rules: PENDING_APPROVAL"
+    - "loss_and_temperature: PENDING_APPROVAL"
+    - "gradient_flow: PENDING_APPROVAL"
+    - "latent_interaction: PENDING_APPROVAL"
+    - "reproducibility: PENDING_APPROVAL"
+    - "reclustering: PENDING_APPROVAL"
+    - "score_3_formula_and_availability: PENDING_APPROVAL"
+  score_fusion:
+    - "missing_score_policy: PENDING_APPROVAL"
+    - "missing_score_weight_renormalization: PENDING_APPROVAL"
+    - "equal_weight_mean: PENDING_APPROVAL"
+    - "alert_budget_status: PENDING_AUTHORITATIVE_ALERT_BUDGET"
+    - "explicit_alert_budget: null"
