@@ -1030,10 +1030,20 @@ class CausalUserHistory:
 
 def source_availability_for_day(
     day: pd.Timestamp,
-    source_availability: dict[str, set[pd.Timestamp]] | None,
+    source_availability: dict[str, set[pd.Timestamp]],
 ) -> dict[str, int]:
+    """Return per-source availability for one day from authoritative metadata.
+
+    A missing availability calendar is never silently replaced with an
+    all-available assumption: callers must supply the label-free raw quality
+    observed-date calendar so unavailable sources remain distinguishable from
+    observed zero activity.
+    """
     if source_availability is None:
-        return {source: 1 for source in SOURCE_ORDER}
+        raise ValueError(
+            "Authoritative source_availability metadata is required; refusing "
+            "to assume all sources are available."
+        )
     normalized_day = pd.Timestamp(day).normalize()
     return {
         source: int(normalized_day in source_availability.get(source, set()))
@@ -1207,6 +1217,11 @@ def aggregate_daily_user_features(
     """
     if events.empty:
         return pd.DataFrame(columns=[*DAILY_METADATA_COLUMNS, *FEATURE_COLUMNS])
+    if source_availability is None:
+        raise ValueError(
+            "Authoritative source_availability metadata is required for daily "
+            "feature aggregation; refusing to assume all sources are available."
+        )
     required = {user_column, timestamp_column, source_column, event_type_column}
     missing = sorted(required - set(events.columns))
     if missing:
@@ -1335,17 +1350,19 @@ def apply_undefined_ratio_sentinels(frame: pd.DataFrame) -> pd.DataFrame:
 
 def load_source_availability_from_report(
     report_path: str | Path,
-) -> dict[str, set[pd.Timestamp]] | None:
+) -> dict[str, set[pd.Timestamp]]:
     """Load the calendar dates on which each source actually has records."""
     path = Path(report_path)
     if not path.is_file():
-        return None
+        raise FileNotFoundError(f"Raw quality report not found: {path}")
     report = json.loads(path.read_text(encoding="utf-8"))
     availability: dict[str, set[pd.Timestamp]] = {}
     for source in SOURCE_ORDER:
         source_report = report.get("sources", {}).get(source)
         if not source_report:
-            return None
+            raise ValueError(
+                f"Raw quality report does not contain source {source!r}."
+            )
         observed_dates = source_report.get("observed_dates")
         if isinstance(observed_dates, list) and observed_dates:
             availability[source] = {
@@ -1392,6 +1409,11 @@ def run_daily_feature_pipeline(
         raise ValueError("chunksize must be a positive integer.")
     if not weekend_days or not set(weekend_days).issubset(set(range(7))):
         raise ValueError("weekend_days must contain valid weekday numbers (0-6).")
+    if source_availability is None:
+        raise ValueError(
+            "Authoritative source_availability metadata is required for the "
+            "daily feature pipeline; refusing to assume all sources are available."
+        )
     for source in SOURCE_SCHEMAS:
         source_path = source_dir / SOURCE_FILES[source]
         if not source_path.is_file():

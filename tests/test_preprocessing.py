@@ -158,12 +158,22 @@ def test_selection_uses_frozen_train_scaler_parameters():
     expected = (selection - train_mean) / train_scale
     assert np.allclose(transformed, expected, rtol=1e-5, atol=1e-5)
 
+
+def test_local_versioned_scaler_artifacts_use_frozen_train_parameters():
     scaled_path = ROOT / "data" / "interim" / "cert_r52_validation_scaled_v2.csv.gz"
     panel_path = ROOT / "data" / "interim" / "cert_r52_validation_panel.csv.gz"
     scaler_path = ROOT / "data" / "interim" / "cert_r52_standard_scaler_v2.joblib"
     report_path = ROOT / "data" / "interim" / "phase2_preprocessing_report_v2.json"
-    if not all(path.is_file() for path in (scaled_path, panel_path, scaler_path, report_path)):
-        pytest.skip("Versioned Layer 2 preprocessing artifacts are unavailable.")
+    missing = [
+        path.relative_to(ROOT).as_posix()
+        for path in (scaled_path, panel_path, scaler_path, report_path)
+        if not path.is_file()
+    ]
+    if missing:
+        pytest.skip(
+            "Local generated Layer 2 preprocessing artifacts are absent: "
+            + ", ".join(missing)
+        )
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["fit_split"] == "train"
@@ -208,8 +218,16 @@ def test_versioned_log1p_artifacts_match_canonical_without_modifying_it():
     daily_v2 = ROOT / "data" / "interim" / "cert_r52_daily_user_features_v2.csv.gz"
     panel_raw = ROOT / "data" / "interim" / "cert_r52_daily_user_panel.csv.gz"
     panel_v2 = ROOT / "data" / "interim" / "cert_r52_daily_user_panel_v2.csv.gz"
-    if not all(path.is_file() for path in (daily_raw, daily_v2, panel_raw, panel_v2)):
-        pytest.skip("Versioned Layer 2 preprocessing artifacts are unavailable.")
+    missing = [
+        path.relative_to(ROOT).as_posix()
+        for path in (daily_raw, daily_v2, panel_raw, panel_v2)
+        if not path.is_file()
+    ]
+    if missing:
+        pytest.skip(
+            "Local generated Layer 2 preprocessing artifacts are absent: "
+            + ", ".join(missing)
+        )
 
     raw = pd.read_csv(daily_raw, nrows=2000)
     transformed = pd.read_csv(daily_v2, nrows=2000)

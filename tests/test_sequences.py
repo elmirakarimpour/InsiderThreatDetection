@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from insider_threat_detection.data.feature_engineering import SOURCE_ORDER
 from insider_threat_detection.data.sequences import (
     DAY_STATUS_ACTIVE,
     DAY_STATUS_UNAVAILABLE,
@@ -53,6 +54,8 @@ def test_seven_day_sequence_shape_is_n_7_115_and_mask_preserves_activity():
             "has_observed_events": observed,
         }
     )
+    for source in SOURCE_ORDER:
+        data[f"{source}_source_available"] = [1] * 8
     frame = pd.DataFrame(data)
     x, users, ends, mask = build_user_sequences(
         frame,
@@ -67,11 +70,12 @@ def test_seven_day_sequence_shape_is_n_7_115_and_mask_preserves_activity():
     assert mask.shape == (2, 7)
     assert mask.dtype == np.uint8
     assert list(users) == ["u1", "u1"]
+    all_available = np.ones(7, dtype=bool)
     expected_first = encode_day_status_mask(
-        np.array(observed[:7], dtype=bool)
+        np.array(observed[:7], dtype=bool), all_available
     )
     expected_second = encode_day_status_mask(
-        np.array(observed[1:], dtype=bool)
+        np.array(observed[1:], dtype=bool), all_available
     )
     np.testing.assert_array_equal(mask[0], expected_first)
     np.testing.assert_array_equal(mask[1], expected_second)
@@ -99,6 +103,94 @@ def test_day_mask_keeps_unavailable_positions_distinct_from_inactive():
     assert mask[3] != DAY_STATUS_ZERO_ACTIVITY
     with pytest.raises(ValueError):
         encode_day_status_mask(observed, available[:2])
+    with pytest.raises(ValueError):
+        encode_day_status_mask(observed, available, valid_positions=available[:2])
+
+
+def test_day_mask_invalid_temporal_positions_are_unavailable_not_zero_activity():
+    observed = np.array([False, True, False, False])
+    available = np.array([True, True, True, False])
+    valid_positions = np.array([True, False, True, True])
+    mask = encode_day_status_mask(
+        observed, available, valid_positions=valid_positions
+    )
+    assert mask.tolist() == [
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_UNAVAILABLE,
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_UNAVAILABLE,
+    ]
+
+
+def test_day_mask_uses_source_availability_for_all_one_missing_and_partial_time():
+    dates = pd.date_range("2024-01-01", periods=7, freq="D")
+    data = {
+        "user": ["u1"] * 7,
+        "date": dates,
+        "activity": np.arange(1, 8, dtype=float),
+        "has_observed_events": [0, 0, 0, 0, 1, 0, 0],
+    }
+    for source in SOURCE_ORDER:
+        data[f"{source}_source_available"] = [1] * 7
+    # One missing source on an available zero-activity day: day stays available.
+    data["http_source_available"] = [1, 0, 1, 1, 1, 0, 1]
+    # Partial-time unavailable days (all sources missing) are unavailable.
+    for source in SOURCE_ORDER:
+        data[f"{source}_source_available"][1] = 0
+        data[f"{source}_source_available"][6] = 0
+    frame = pd.DataFrame(data)
+    x, users, ends, mask = build_user_sequences(
+        frame,
+        ["activity"],
+        "user",
+        "date",
+        sequence_length=7,
+        observed_column="has_observed_events",
+        return_day_mask=True,
+    )
+    assert x.shape == (1, 7, 1)
+    assert list(users) == ["u1"]
+    assert mask.tolist() == [[
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_UNAVAILABLE,
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_ACTIVE,
+        DAY_STATUS_ZERO_ACTIVITY,
+        DAY_STATUS_UNAVAILABLE,
+    ]]
+
+
+def test_build_user_sequences_requires_authoritative_availability_metadata():
+    dates = pd.date_range("2024-01-01", periods=7, freq="D")
+    frame = pd.DataFrame({
+        "user": ["u1"] * 7,
+        "date": dates,
+        "activity": np.arange(1, 8, dtype=float),
+        "has_observed_events": [1] + [0] * 6,
+    })
+    with pytest.raises(ValueError, match="Missing columns"):
+        build_user_sequences(
+            frame,
+            ["activity"],
+            "user",
+            "date",
+            sequence_length=7,
+            observed_column="has_observed_events",
+            return_day_mask=True,
+        )
+    for source in SOURCE_ORDER:
+        frame[f"{source}_source_available"] = [0] * 7
+    with pytest.raises(ValueError, match="without available source metadata"):
+        build_user_sequences(
+            frame,
+            ["activity"],
+            "user",
+            "date",
+            sequence_length=7,
+            observed_column="has_observed_events",
+            return_day_mask=True,
+        )
 
 
 def test_sequences_do_not_bridge_calendar_gaps_or_split_boundaries():
@@ -106,14 +198,15 @@ def test_sequences_do_not_bridge_calendar_gaps_or_split_boundaries():
         "2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04",
         "2024-01-06", "2024-01-07", "2024-01-08", "2024-01-09",
     ])
-    frame = pd.DataFrame(
-        {
-            "user": ["u1"] * 8,
-            "date": dates,
-            "activity": np.arange(1, 9, dtype=float),
-            "has_observed_events": [1, 0, 1, 1, 1, 1, 1, 1],
-        }
-    )
+    data = {
+        "user": ["u1"] * 8,
+        "date": dates,
+        "activity": np.arange(1, 9, dtype=float),
+        "has_observed_events": [1, 0, 1, 1, 1, 1, 1, 1],
+    }
+    for source in SOURCE_ORDER:
+        data[f"{source}_source_available"] = [1] * 8
+    frame = pd.DataFrame(data)
     x, users, ends, mask = build_user_sequences(
         frame,
         ["activity"],
@@ -160,8 +253,22 @@ def test_layer2_versioned_sequences_shape_mask_and_split_boundaries():
                 split_dir / "metadata.csv.gz",
             ]
         )
-    if not all(path.is_file() for path in required_paths):
-        pytest.skip("Versioned Layer 2 sequence artifacts are unavailable.")
+    missing = [
+        path.relative_to(ROOT).as_posix()
+        for path in required_paths
+        if not path.is_file()
+    ]
+    if not missing and not (output_root / "phase2_sequence_report.json").is_file():
+        missing.append(
+            (output_root / "phase2_sequence_report.json")
+            .relative_to(ROOT)
+            .as_posix()
+        )
+    if missing:
+        pytest.skip(
+            "Local generated Layer 2 sequence artifacts are absent: "
+            + ", ".join(missing)
+        )
 
     report = json.loads(
         (output_root / "phase2_sequence_report.json").read_text(encoding="utf-8")

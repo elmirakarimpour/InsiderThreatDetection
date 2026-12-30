@@ -20,6 +20,7 @@ from insider_threat_detection.data.feature_engineering import (  # noqa: E402
     aggregate_daily_user_features,
     apply_undefined_ratio_sentinels,
     run_daily_feature_pipeline,
+    source_availability_for_day,
 )
 from insider_threat_detection.data.sequences import (  # noqa: E402
     complete_daily_user_panel_file,
@@ -103,8 +104,16 @@ def test_transformed_regular_panel_matches_ratiofixed_reference(split):
         / "interim"
         / f"cert_r52_{split}_panel_ratiofixed.csv.gz"
     )
-    if not regular.is_file() or not reference.is_file():
-        pytest.skip("Local panel/reference pair is unavailable.")
+    missing = [
+        path.relative_to(ROOT).as_posix()
+        for path in (regular, reference)
+        if not path.is_file()
+    ]
+    if missing:
+        pytest.skip(
+            "Local generated ratiofixed reference panel artifacts are absent: "
+            + ", ".join(missing)
+        )
 
     regular_chunks = pd.read_csv(
         regular,
@@ -504,11 +513,13 @@ def test_layer2_feature_groups_partition_canonical_behavioral_schema():
         "http": 14,
     }
     assert set(groups) == set(expected_counts)
+    assert len(groups) == 7
     for group_name, expected_count in expected_counts.items():
         features = groups[group_name]["features"]
         assert groups[group_name]["expected_count"] == expected_count
         assert len(features) == expected_count
         assert len(set(features)) == expected_count
+        assert [f for f in retained if f in set(features)] == features
 
     all_group_features = [
         feature
@@ -519,6 +530,11 @@ def test_layer2_feature_groups_partition_canonical_behavioral_schema():
     assert len(set(all_group_features)) == 112
     assert all(feature in retained for feature in all_group_features)
     assert all(retained.count(feature) == 1 for feature in all_group_features)
+    for feature in all_group_features:
+        assert sum(
+            feature in set(groups[group_name]["features"])
+            for group_name in expected_counts
+        ) == 1
 
     context = layer2["context_features"]
     assert context == ["is_weekend", "day_of_week_sin", "day_of_week_cos"]
@@ -535,22 +551,69 @@ def test_layer2_feature_groups_partition_canonical_behavioral_schema():
     assert layer2["behavioral_feature_count"] == 112
     assert layer2["context_feature_count"] == 3
 
-    # Live Layer 1 feature list agrees with the frozen contract manifest.
-    assert set(FEATURE_COLUMNS) == set(retained) | {"file_other_count"}
+    # Canonical order is the frozen retained list; the live Layer 1 code order
+    # agrees exactly after excluding the dropped constant file_other_count.
+    assert retained == [f for f in FEATURE_COLUMNS if f != "file_other_count"]
+    assert layer2["context_features_are_input_only"] is True
+    assert layer2["context_features_excluded_from_loss_and_score_1"] is True
+    layer2_full = contract["layer2"]
+    assert layer2_full["loss"]["context_features_excluded"] is True
+    assert layer2_full["loss"]["activity_weighting"]["context_features_weight"] == 0.0
+    assert layer2_full["score_1"]["groups"] == (
+        "all seven behavioral feature groups with equal group weight via "
+        "arithmetic mean of per-group mean Huber errors"
+    )
+
+
+def test_local_phase2_preprocessing_report_matches_contract_schema():
+    import json
+    import yaml
+
     report_path = ROOT / "data" / "interim" / "phase2_preprocessing_report.json"
-    if report_path.is_file():
-        import json
+    if not report_path.is_file():
+        pytest.skip(
+            "Local generated Phase 2 preprocessing report is absent; schema "
+            "tests run independently from this integration artifact."
+        )
+    contract = yaml.safe_load(
+        (ROOT / "configs" / "experiment_contract.yaml").read_text(encoding="utf-8")
+    )
+    retained = contract["layer1_representation"]["retained_feature_columns"]
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["retained_features"] == retained
 
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        assert report["retained_features"] == retained
+
+def test_source_availability_metadata_distinguishes_all_one_missing_and_partial_time():
+    day1 = pd.Timestamp("2024-01-01")
+    day2 = pd.Timestamp("2024-01-02")
+    day3 = pd.Timestamp("2024-01-03")
+    availability = {
+        "logon": {day1, day3},
+        "device": {day1, day3},
+        "file": {day1, day3},
+        "email": {day1, day3},
+        "http": {day1},
+    }
+    assert source_availability_for_day(day1, availability) == {
+        "logon": 1, "device": 1, "file": 1, "email": 1, "http": 1,
+    }
+    assert source_availability_for_day(day2, availability) == {
+        "logon": 0, "device": 0, "file": 0, "email": 0, "http": 0,
+    }
+    assert source_availability_for_day(day3, availability) == {
+        "logon": 1, "device": 1, "file": 1, "email": 1, "http": 0,
+    }
 
 
-def test_source_availability_absent_marks_missing_source_without_merging_sources():
+def test_source_availability_metadata_is_required_not_assumed_all_available():
     events = pd.DataFrame([
         _event_rows("u1", "2024-01-01", 9, "logon", "logon"),
         _event_rows("u1", "2024-01-01", 10, "http", "request", url="https://a.example/"),
     ])
-    features = aggregate_daily_user_features(events, source_availability=None)
+    with pytest.raises(ValueError, match="Authoritative source_availability"):
+        aggregate_daily_user_features(events, source_availability=None)
+    availability = _availability(["2024-01-01"])
+    features = aggregate_daily_user_features(events, source_availability=availability)
     row = features.iloc[0]
     assert row["logon_event_count"] == 1
     assert row["http_event_count"] == 1

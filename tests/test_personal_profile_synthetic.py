@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
+import yaml
 
 # ============================================================
 # PROJECT IMPORT
@@ -17,6 +19,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from insider_threat_detection.data.feature_engineering import FEATURE_COLUMNS
 from insider_threat_detection.training import personal_profile as pp
 
 
@@ -1164,9 +1167,81 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
     def test_canonical_schema_and_registries_align_with_layer1(self):
         pp.validate_registry_consistency()
 
-        manifest = pp.load_feature_manifest()
+        contract = yaml.safe_load(
+            (PROJECT_ROOT / "configs" / "experiment_contract.yaml").read_text(
+                encoding="utf-8"
+            )
+        )
+        layer2 = contract["layer2"]["input"]
+        manifest = list(
+            contract["layer1_representation"]["retained_feature_columns"]
+        )
+        groups = layer2["feature_groups"]
+        context = layer2["context_features"]
         self.assertEqual(len(manifest), 115)
+        self.assertEqual(len(set(manifest)), 115)
         self.assertEqual(tuple(manifest), pp.CANONICAL_RETAINED_FEATURES)
+        self.assertEqual(
+            manifest, [f for f in FEATURE_COLUMNS if f != "file_other_count"]
+        )
+        self.assertEqual(layer2["input_feature_count"], 115)
+        self.assertEqual(layer2["behavioral_feature_count"], 112)
+        self.assertEqual(layer2["context_feature_count"], 3)
+        self.assertEqual(len(context), 3)
+        self.assertEqual(len(groups), 7)
+        self.assertEqual(
+            set(groups),
+            {
+                "general",
+                "hourly_pattern",
+                "logon",
+                "device",
+                "file",
+                "email",
+                "http",
+            },
+        )
+        group_features = []
+        for group_name, group in groups.items():
+            features = group["features"]
+            self.assertEqual(group["expected_count"], len(features))
+            self.assertEqual(len(features), len(set(features)))
+            self.assertEqual(
+                [f for f in manifest if f in set(features)], features
+            )
+            self.assertTrue(set(features).isdisjoint(context))
+            group_features.extend(features)
+        self.assertEqual(len(group_features), 112)
+        self.assertEqual(len(set(group_features)), 112)
+        for feature in group_features:
+            self.assertEqual(
+                sum(
+                    feature in set(groups[name]["features"])
+                    for name in groups
+                ),
+                1,
+                msg=f"{feature} must belong to exactly one behavioral group",
+            )
+        self.assertEqual(set(group_features) | set(context), set(manifest))
+        self.assertTrue(set(group_features).isdisjoint(context))
+        self.assertIs(layer2["context_features_are_input_only"], True)
+        self.assertIs(
+            layer2["context_features_excluded_from_loss_and_score_1"], True
+        )
+        self.assertIs(
+            contract["layer2"]["loss"]["context_features_excluded"], True
+        )
+        self.assertEqual(
+            contract["layer2"]["loss"]["activity_weighting"][
+                "context_features_weight"
+            ],
+            0.0,
+        )
+        self.assertEqual(
+            contract["layer2"]["score_1"]["groups"],
+            "all seven behavioral feature groups with equal group weight via "
+            "arithmetic mean of per-group mean Huber errors",
+        )
         pp.validate_feature_schema(manifest)
 
         # Obsolete pre-Layer-1 names must not survive in registries.
@@ -1887,6 +1962,23 @@ class TestPersonalProfileFeatureDomains(unittest.TestCase):
         ].reset_index(drop=True)
         with self.assertRaisesRegex(ValueError, "at least two unique dates"):
             pp.build_train_reference_scores(one_date, features)
+
+
+def test_local_preprocessing_report_matches_contract_manifest():
+    if not pp.PREPROCESSING_REPORT.is_file():
+        pytest.skip(
+            "Local generated Phase 2 preprocessing report is absent; the schema "
+            "test validates the committed contract manifest independently."
+        )
+    contract = yaml.safe_load(
+        (PROJECT_ROOT / "configs" / "experiment_contract.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    manifest = list(
+        contract["layer1_representation"]["retained_feature_columns"]
+    )
+    assert pp.load_feature_manifest() == manifest
 
 
 # ============================================================

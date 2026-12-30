@@ -137,6 +137,11 @@ def complete_daily_user_panel_file(
         raise FileNotFoundError(f"Input feature table not found: {source}")
     if chunksize < 1:
         raise ValueError("chunksize must be at least 1.")
+    if source_availability is None:
+        raise ValueError(
+            "Authoritative source_availability metadata is required for panel "
+            "completion; refusing to assume all sources are available."
+        )
     if not set(weekend_days).issubset(set(range(7))) or not weekend_days:
         raise ValueError("weekend_days must contain weekday numbers from 0 to 6.")
     if destination.exists() and not overwrite:
@@ -274,6 +279,15 @@ def complete_daily_user_panel_file(
                 else:
                     active_frame = None
 
+                availability = source_availability_for_day(
+                    current_day, source_availability
+                )
+                if active_frame is not None and not any(availability.values()):
+                    raise ValueError(
+                        f"Active rows on {current_day.date()} require at least one "
+                        "available source in authoritative availability metadata."
+                    )
+
                 day_label = current_day.strftime("%Y-%m-%d")
                 active_binary_arrays: dict[str, np.ndarray] = {}
                 active_user_set: set[str] = set()
@@ -408,9 +422,6 @@ def complete_daily_user_panel_file(
                 else:
                     active_frame = None
 
-                availability = source_availability_for_day(
-                    current_day, source_availability
-                )
                 if active_frame is not None:
                     for name in SOURCE_ORDER:
                         column = f"{name}_source_available"
@@ -423,15 +434,7 @@ def complete_daily_user_panel_file(
                             )
                             active_binary_arrays[column] = parsed_flags
                             active_frame[column] = parsed_flags.astype(np.int8)
-                        if source_availability is None:
-                            unique_values = set(parsed_flags.tolist())
-                            if len(unique_values) != 1:
-                                raise ValueError(
-                                    f"Inconsistent {column} values on "
-                                    f"{current_day.date()}."
-                                )
-                            availability[name] = int(next(iter(unique_values)))
-                        elif not np.array_equal(
+                        if not np.array_equal(
                             parsed_flags,
                             np.full(len(parsed_flags), bool(availability[name])),
                         ):
@@ -639,23 +642,32 @@ def complete_daily_user_panel_file(
 
 def encode_day_status_mask(
     observed: np.ndarray,
-    available: np.ndarray | None = None,
+    available: np.ndarray,
+    *,
+    valid_positions: np.ndarray | None = None,
 ) -> np.ndarray:
     """Encode day status with 0=unavailable, 1=zero-activity, 2=active.
 
-    Missing or unavailable positions always remain code 0 and are never
-    converted into observed zero-activity days.
+    ``available`` is the authoritative source-availability mask and is required.
+    ``valid_positions`` optionally marks positions with valid calendar alignment.
+    Missing, unavailable, temporally invalid, or out-of-calendar positions always
+    remain code 0 and are never converted into observed zero-activity days.
     """
     observed_array = np.asarray(observed, dtype=bool)
-    if available is None:
-        available_array = np.ones(observed_array.shape, dtype=bool)
-    else:
-        available_array = np.asarray(available, dtype=bool)
-        if available_array.shape != observed_array.shape:
-            raise ValueError("available mask must have the same shape as observed.")
+    available_array = np.asarray(available, dtype=bool)
+    if available_array.shape != observed_array.shape:
+        raise ValueError("available mask must have the same shape as observed.")
+    effective_available = available_array
+    if valid_positions is not None:
+        valid_array = np.asarray(valid_positions, dtype=bool)
+        if valid_array.shape != observed_array.shape:
+            raise ValueError(
+                "valid_positions mask must have the same shape as observed."
+            )
+        effective_available = available_array & valid_array
     mask = np.zeros(observed_array.shape, dtype=np.uint8)
-    mask[available_array & ~observed_array] = DAY_STATUS_ZERO_ACTIVITY
-    mask[available_array & observed_array] = DAY_STATUS_ACTIVE
+    mask[effective_available & ~observed_array] = DAY_STATUS_ZERO_ACTIVITY
+    mask[effective_available & observed_array] = DAY_STATUS_ACTIVE
     return mask
 
 
@@ -667,6 +679,7 @@ def build_user_sequences(
     sequence_length: int,
     *,
     observed_column: str | None = None,
+    availability_columns: tuple[str, ...] | None = None,
     return_day_mask: bool = False,
 ) -> tuple[np.ndarray, ...]:
     """Build rolling windows only within strictly consecutive calendar-day runs.
@@ -674,16 +687,31 @@ def build_user_sequences(
     This in-memory helper is intended for small datasets and tests. Do not use it
     to materialize all overlapping CERT windows: use a lazy Dataset or batched
     window iterator for full-scale model training.
+
+    When ``return_day_mask=True``, ``observed_column`` and authoritative
+    per-source availability metadata are required. A day is considered available
+    when at least one source availability flag is true.
     """
     if sequence_length < 1:
         raise ValueError("sequence_length must be at least 1.")
     required = [*feature_columns, user_column, timestamp_column]
+    availability_names: tuple[str, ...] = ()
     if return_day_mask:
         if observed_column is None:
             raise ValueError(
                 "observed_column is required when return_day_mask=True."
             )
+        if availability_columns is None:
+            availability_columns = tuple(
+                f"{source}_source_available" for source in SOURCE_ORDER
+            )
+        if not availability_columns:
+            raise ValueError(
+                "availability_columns must be non-empty when return_day_mask=True."
+            )
+        availability_names = tuple(availability_columns)
         required.append(observed_column)
+        required.extend(availability_names)
     missing = sorted(set(required) - set(frame.columns))
     if missing:
         raise ValueError(f"Missing columns: {missing}")
@@ -708,11 +736,24 @@ def build_user_sequences(
         if not np.isfinite(values).all():
             raise ValueError(f"Features contain NaN or infinite values for user {user_id}.")
         observed_values = None
+        available_values = None
         if return_day_mask:
             assert observed_column is not None
             observed_values = _parse_observed_flags(
                 group[observed_column], observed_column
             )
+            source_availability_matrix = np.column_stack(
+                [
+                    _parse_observed_flags(group[column], column)
+                    for column in availability_names
+                ]
+            )
+            available_values = source_availability_matrix.any(axis=1)
+            if np.any(observed_values & ~available_values):
+                raise ValueError(
+                    f"Observed events on a day without available source metadata "
+                    f"for user {user_id}."
+                )
 
         # Split at missing calendar days; never bridge an unobserved gap.
         day_differences = np.diff(times).astype("timedelta64[D]").astype(np.int64)
@@ -722,6 +763,16 @@ def build_user_sequences(
         for run_start, run_end in zip(run_starts, run_ends):
             run_values = values[run_start:run_end]
             run_times = times[run_start:run_end]
+            run_observed = (
+                observed_values[run_start:run_end]
+                if observed_values is not None
+                else None
+            )
+            run_available = (
+                available_values[run_start:run_end]
+                if available_values is not None
+                else None
+            )
             if len(run_values) < sequence_length:
                 continue
             for end in range(sequence_length - 1, len(run_values)):
@@ -730,11 +781,12 @@ def build_user_sequences(
                 users.append(str(user_id))
                 end_times.append(run_times[end])
                 if return_day_mask:
-                    assert observed_values is not None
+                    assert run_observed is not None
+                    assert run_available is not None
                     day_masks.append(
                         encode_day_status_mask(
-                            observed_values[start:end + 1],
-                            np.ones(sequence_length, dtype=bool),
+                            run_observed[start:end + 1],
+                            run_available[start:end + 1],
                         )
                     )
 
@@ -1048,6 +1100,23 @@ def _validate_sequence_day(
             "has_sufficient_personal_history disagrees with prior_active_days "
             f"on {day.date()}."
         )
+    source_availability = np.column_stack(
+        [metadata[f"{name}_source_available"] for name in SOURCE_ORDER]
+    )
+    any_source_available = source_availability.any(axis=1)
+    if np.any(observed & ~any_source_available):
+        raise ValueError(
+            f"Observed events on a day with no available source on {day.date()}."
+        )
+    for source in SOURCE_ORDER:
+        if np.any(
+            metadata[f"has_{source}_events"]
+            & ~metadata[f"{source}_source_available"]
+        ):
+            raise ValueError(
+                f"{source} activity is marked on a day when {source} is "
+                f"unavailable on {day.date()}."
+            )
 
     return (
         user_ids.astype(str).tolist(),
@@ -1216,6 +1285,7 @@ def _write_split_sequence_arrays(
 
     buffers: dict[str, deque[int]] = {}
     observed_buffers: dict[str, deque[bool]] = {}
+    availability_buffers: dict[str, deque[bool]] = {}
     date_buffers: dict[str, deque[pd.Timestamp]] = {}
     last_dates: dict[str, pd.Timestamp] = {}
 
@@ -1249,6 +1319,12 @@ def _write_split_sequence_arrays(
                     day_frame,
                     feature_columns,
                 )
+                day_source_available = np.column_stack(
+                    [
+                        metadata_arrays[f"{name}_source_available"]
+                        for name in SOURCE_ORDER
+                    ]
+                ).any(axis=1)
 
                 next_row_cursor = row_cursor + len(values)
                 if next_row_cursor > rows_expected:
@@ -1265,11 +1341,17 @@ def _write_split_sequence_arrays(
                     if last_dates.get(user_id) != previous_day:
                         buffers[user_id] = deque(maxlen=sequence_length)
                         observed_buffers[user_id] = deque(maxlen=sequence_length)
+                        availability_buffers[user_id] = deque(
+                            maxlen=sequence_length
+                        )
                         date_buffers[user_id] = deque(maxlen=sequence_length)
 
                     user_buffer = buffers[user_id]
                     user_buffer.append(row_cursor + local_index)
                     observed_buffers[user_id].append(bool(observed[local_index]))
+                    availability_buffers[user_id].append(
+                        bool(day_source_available[local_index])
+                    )
                     date_buffers[user_id].append(day)
                     last_dates[user_id] = day
 
@@ -1304,7 +1386,10 @@ def _write_split_sequence_arrays(
                                 )
                             window_mask = encode_day_status_mask(
                                 np.asarray(observed_buffers[user_id], dtype=bool),
-                                valid_positions,
+                                np.asarray(
+                                    availability_buffers[user_id], dtype=bool
+                                ),
+                                valid_positions=valid_positions,
                             )
                             assert day_mask is not None
                             day_mask[window_cursor] = window_mask
