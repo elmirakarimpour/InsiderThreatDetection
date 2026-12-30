@@ -138,11 +138,6 @@ def _validate_frozen_contract_file_version(
         historical_version = lineage.get("frozen_layer2_config_contract_file_version")
         if historical_version is not None:
             _require_equal(
-                lineage.get("previous_version"),
-                historical_version,
-                "contract_lineage.previous_version",
-            )
-            _require_equal(
                 lineage.get("frozen_layer2_config_path"),
                 DEFAULT_AUTOENCODER_CONFIG_PATH,
                 "contract_lineage.frozen_layer2_config_path",

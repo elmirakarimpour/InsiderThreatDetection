@@ -328,7 +328,8 @@ def test_config_validation_rejects_wrong_counts_partition_context_order_or_names
 
 def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_version():
     assert CONFIG.raw["contract"]["contract_file_version"] == "1.2.0"
-    assert CONFIG.contract["contract_version"] == "1.3.0"
+    assert CONFIG.contract["contract_version"] == "1.4.0"
+    assert CONFIG.contract["contract_lineage"]["previous_version"] == "1.3.0"
     assert (
         CONFIG.contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
         == "1.2.0"
@@ -340,8 +341,10 @@ def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_versio
         validate_autoencoder_config_document(unsupported, CONFIG.contract)
 
     mismatched_lineage = copy.deepcopy(CONFIG.contract)
-    mismatched_lineage["contract_lineage"]["previous_version"] = "1.1.0"
-    with pytest.raises(ValueError, match="contract_lineage.previous_version"):
+    mismatched_lineage["contract_lineage"][
+        "frozen_layer2_config_contract_file_version"
+    ] = "1.1.0"
+    with pytest.raises(ValueError, match="contract.contract_file_version"):
         validate_autoencoder_config_document(CONFIG.raw, mismatched_lineage)
 
 

@@ -1,27 +1,33 @@
-# IDEC downstream configuration for research-design review only.
-# Execution is BLOCKED until every PENDING_APPROVAL decision is approved.
-# No PCA fitting, K-means, IDEC training, clustering, contrastive training,
-# score fusion, threshold selection, or final evaluation is authorized here.
-idec_config_version: "idec_r52_v1"
-status: "BLOCKED"
-approval_status: "PENDING_APPROVAL"
+# IDEC downstream configuration.
+# Train-only PCA initialization and K-means clustering-stability analysis are
+# approved for execution. IDEC training, Score 2 implementation, contrastive
+# training, score fusion, threshold selection, and final evaluation remain
+# blocked.
+idec_config_version: "idec_r52_v2"
+status: "APPROVED_FOR_PCA_KMEANS_STABILITY_ONLY"
+approval_status: "PCA_KMEANS_STABILITY_APPROVED_IDEC_TRAINING_BLOCKED"
 experiment_name: "idec_personalized_cluster_drift"
-execution_scope: "configuration_and_contract_only"
-block_reason: "Unsupported scientific choices remain PENDING_APPROVAL; K-means and IDEC training are blocked until all required decisions are approved."
-implementation_allowed: false
-blocked_steps:
+execution_scope: "train_only_pca_kmeans_stability_analysis"
+implementation_allowed: true
+authorized_steps:
   - "pca_fitting"
   - "kmeans"
+  - "stability_analysis"
+blocked_steps:
   - "idec_training"
   - "score_2_implementation"
   - "contrastive_training"
   - "score_fusion"
+  - "calibration"
+  - "missing_score_fusion"
+  - "equal_weight_fusion"
   - "threshold_selection"
   - "final_evaluation"
+block_reason: "IDEC training is not authorized in this task and its weight_decay remains PENDING_APPROVAL; Score 2 implementation, contrastive training, fusion, calibration, threshold selection, and final evaluation remain blocked."
 
 contract:
   path: "configs/experiment_contract.yaml"
-  contract_version: "1.3.0"
+  contract_version: "1.4.0"
   idec_section: "idec"
   layer2_section: "layer2"
   layer2_contract_version: "layer2_frozen_v1"
@@ -83,56 +89,145 @@ downstream_seed_policy:
   selects_checkpoint: false
   applies_to: "Every one of the five independent checkpoints 42-46; all are evaluated and reported."
 
+clustering_population:
+  split: "train"
+  active_final_day_only: true
+  final_day_day_mask_code: 2
+  exclude_zero_activity_final_day_code: 1
+  exclude_invalid_or_unavailable_final_day_code: 0
+  same_eligible_train_user_population_across_all_five_checkpoints: true
+  include_every_eligible_active_window_of_selected_users: true
+  inactive_endpoint_limitation: "Approximately 30% of Train windows end on a zero-activity/inactive final day and are excluded from PCA fitting, K-means fitting, and stability analysis; results characterize active-endpoint behavior only and do not score inactivity."
+  report:
+    - "total_train_windows"
+    - "active_final_day_windows"
+    - "excluded_zero_activity_final_day_windows"
+    - "excluded_invalid_or_unavailable_final_day_windows"
+    - "unique_active_users"
+    - "inactive_endpoint_fraction"
+
 pca_projection:
   method: "PCA"
   input_dimension: 32
   output_dimension: 16
   fit_split: "train"
-  fit_scope: "per_checkpoint_train_latents_only"
+  fit_scope: "per_checkpoint_train_active_final_day_latents_only"
   per_checkpoint_independent_fit: true
-  fit_data: "Encoder latents from each frozen checkpoint on Train windows only."
+  fit_data: "Encoder latents from each frozen checkpoint on Train active-final-day windows only (day_mask[:, -1] == 2)."
+  population: "same eligible Train active-final-day windows across all five checkpoints"
+  centering_enabled: true
+  centering_implementation: "scikit-learn PCA internal per-checkpoint mean subtraction"
+  scaling_before_pca: "none"
+  external_standard_scaler: false
+  z_score: false
+  whitening: false
+  solver: "full"
+  random_state_rule: "Not used; full SVD PCA is deterministic for the fixed input population. No random_state or external scaler is used."
+  no_parameter_reuse_across_checkpoints: true
   transform_scope: ["train", "selection", "calibration", "threshold"]
   test_use: "Only post-freeze evaluation inference; never fitting or selection."
-  scaling_before_pca: "PENDING_APPROVAL"
-  whitening: "PENDING_APPROVAL"
-  solver: "PENDING_APPROVAL"
-  random_state_rule: "PENDING_APPROVAL"
   no_fit_on_validation_calibration_threshold_or_test: true
+  record:
+    settings: true
+    input_and_output_shapes: true
+    explained_variance_ratios: true
+    cumulative_explained_variance: true
+    projection_matrix_sha256: true
+    population_size: true
+    artifact_sha256: true
+    no_user_ids_in_aggregate_manifests: true
   forbidden:
     - "fitting on Selection, Calibration, Threshold, or Test"
     - "pooling latents across checkpoints for one PCA fit"
+    - "refitting or reusing PCA parameters across checkpoints"
+    - "external StandardScaler or z-score scaling"
     - "using labels or user_id as PCA input"
 
 candidate_k: [5, 8, 10, 15]
 
 stability_ari:
   metric: "adjusted_rand_score"
-  compares: "independent unsupervised clustering partitions only"
+  compares: "independent unsupervised K-means clustering partitions only"
   label_based_ari_allowed_for_selection: false
   label_based_ari_allowed_stage: "post-hoc evaluation/ only after complete final freeze"
   label_based_ari_cannot_influence_k: true
-  partition_source: "PENDING_APPROVAL"
-  number_of_partitions: "PENDING_APPROVAL"
-  sampling_protocol: "PENDING_APPROVAL"
-  restart_protocol: "PENDING_APPROVAL"
-  stability_threshold: "PENDING_APPROVAL"
+  partition_source: "Independent K-means fit for each checkpoint, candidate K, and deterministic user-level subsample; partitions contain no labels."
+  number_of_partitions: 5
+  number_of_pairwise_comparisons: 10
+  subsample_fraction_of_users: 0.8
+  number_of_subsamples: 5
+  sampling_protocol: "Sort eligible Train active users. For subsample index i in 0..4, create numpy.random.SeedSequence([downstream_seed, i]), derive an explicit seed, and draw floor(0.8 * n_users) users without replacement using numpy.random.default_rng(seed_sequence); include every eligible active window of selected users."
+  derived_seed_rule: "seed_sequence_entropy=[downstream_seed, subsample_index]; derived_seed=int(SeedSequence.generate_state(1, dtype=uint32)[0])"
+  same_subsamples_across_all_checkpoints_and_candidate_k: true
+  comparison_population: "exact common eligible active windows belonging to users present in both subsamples"
+  common_user_definition: "users selected in both subsamples"
+  common_window_definition: "all eligible active final-day Train windows of users selected in both subsamples"
+  acceptance_threshold: 0.8
+  require_every_pair_at_least_threshold: true
+  require_all_five_checkpoints: true
+  require_all_candidate_k: true
+  report_all_10_pairwise_aris: true
+  report_statistics:
+    - "all_10_pairwise_aris"
+    - "arithmetic_mean"
+    - "minimum"
+    - "maximum"
+    - "sample_std_ddof_1"
+    - "common_user_count"
+    - "common_window_count"
+  sample_std_ddof: 1
+  threshold_immutable: true
 
 k_selection:
-  default_rule: "Strongest pre-registered label-free stability subject to cluster viability; deterministic ties resolve to the smaller K."
-  primary_criterion: "Pairwise label-free stability ARI between independent unsupervised clustering partitions only."
-  kmeans_status: "BLOCKED"
-  kmeans_restart_count: "PENDING_APPROVAL"
-  kmeans_initialization: "PENDING_APPROVAL"
-  kmeans_sampling_rule: "PENDING_APPROVAL"
-  minimum_cluster_size: "PENDING_APPROVAL"
-  very_small_cluster_definition: "PENDING_APPROVAL"
+  rule: "Select the smallest candidate K satisfying the stability ARI threshold for every pairwise comparison and cluster viability for every fitted subsample across all five checkpoints."
+  primary_criterion: "Pairwise label-free stability ARI between independent unsupervised K-means partitions only, subject to pre-registered cluster viability."
+  kmeans_status: "APPROVED_FOR_EXECUTION"
+  kmeans:
+    initialization: "k-means++"
+    restart_count_n_init: 20
+    max_iter: 300
+    tolerance_tol: 0.0001
+    algorithm: "lloyd"
+    copy_x: true
+    verbose: 0
+    scikit_learn_version: "1.9.1"
+    random_state_rule: "Per-fit deterministic seed from numpy.random.SeedSequence([downstream_seed, checkpoint_seed, candidate_k, subsample_index]).generate_state(1, dtype=uint32)[0], passed explicitly as random_state."
+    all_parameters_explicit: true
+  sampling_rule: "Deterministic user-level subsampling rooted at downstream_seed 42; five 80%-user subsamples shared across all five checkpoints and all candidate K."
+  require_stability_across_all_five_checkpoints: true
+  require_cluster_viability_across_every_fitted_subsample: true
+  no_acceptable_k_label: "NO_ACCEPTABLE_K"
+  no_acceptable_k_policy: "Preserve all results, do not relax any rule, and do not start IDEC training."
   tie_breaker: "smaller K"
-  unsupported_values_not_invented:
-    - "restart count"
-    - "stability threshold"
-    - "minimum cluster sizes"
-    - "sampling rules"
-    - "acceptance values"
+
+cluster_viability:
+  applied_to: "every cluster in every fitted subsample"
+  corresponding_fitting_population: "all eligible active final-day Train windows of the selected 80% users for that subsample"
+  minimum_cluster_size_fraction: 0.01
+  maximum_cluster_size_fraction: 0.60
+  minimum_comparison: ">="
+  maximum_comparison: "<="
+  empty_clusters_valid: false
+  empty_clusters_invalidate_candidate_k: true
+  singleton_clusters_reported_separately: true
+  very_small_clusters_reported_separately: true
+  very_small_cluster_definition: "non-empty cluster with size < 1% of the corresponding fitting population; empty clusters are reported separately and invalidate viability"
+  constraints_pre_registered_and_immutable: true
+  never_hide_small_clusters: true
+  report_per_fitted_subsample:
+    - "cluster_counts"
+    - "cluster_percentages"
+    - "smallest_cluster_size"
+    - "largest_cluster_size"
+    - "mean_cluster_size"
+    - "empty_cluster_count"
+    - "singleton_cluster_count"
+    - "very_small_cluster_count"
+    - "largest_to_smallest_ratio"
+    - "max_cluster_share"
+    - "below_minimum_threshold_cluster_count"
+    - "above_maximum_threshold_cluster_count"
+    - "viable"
 
 cluster_diagnostics:
   pre_registered_for_every_candidate_k: true
@@ -148,40 +243,77 @@ cluster_diagnostics:
     - "singleton_cluster_count"
     - "very_small_cluster_count"
     - "imbalance"
-  imbalance_reporting: "Report largest-to-smallest cluster-size ratio and maximum cluster share; acceptance threshold is PENDING_APPROVAL."
+  imbalance_reporting: "Report largest-to-smallest cluster-size ratio and maximum cluster share; no extra imbalance threshold beyond the approved 1% minimum and 60% maximum cluster-size constraints."
   empty_clusters_valid: false
   empty_clusters_invalidate_candidate_k: true
   singleton_clusters_reported_separately: true
   very_small_clusters_reported_separately: true
-  minimum_acceptable_cluster_size: "PENDING_APPROVAL"
-  very_small_cluster_threshold: "PENDING_APPROVAL"
-  imbalance_acceptance_threshold: "PENDING_APPROVAL"
+  minimum_acceptable_cluster_size: "1% of corresponding fitting population"
+  maximum_acceptable_cluster_size: "60% of corresponding fitting population"
+  minimum_acceptable_cluster_size_fraction: 0.01
+  maximum_acceptable_cluster_size_fraction: 0.60
+  constraints_immutable: true
 
 loss:
   total_equation: "L_total = L_rec + 0.1 * L_KL"
-  l_rec: "Frozen Layer 2 group-balanced Huber reconstruction loss with frozen day-mask weights and context features excluded."
+  l_rec: "Existing frozen Layer 2 group-balanced Huber reconstruction loss with frozen day-mask weights and context features excluded; unchanged."
   l_kl: "IDEC Student-t soft assignment versus sharpened target KL divergence."
   kl_coefficient: 0.1
   kl_coefficient_explicit: true
-  student_t_alpha: "PENDING_APPROVAL"
-  clustering_representation_and_pca_gradient_flow: "PENDING_APPROVAL"
+  student_t_alpha: 1
+  target_distribution: "Sharpened target P computed from current soft assignments q; P is detached (stop-gradient) before KL."
+  target_gradient: "detached"
+  kl_gradient_must_reach_encoder: true
+  reconstruction_uses_original_32d_latent: true
+  clustering_uses_16d_pca_projection: true
+  clustering_representation_and_pca_gradient_flow: "Encoder produces original 32-d latent z. L_rec uses z directly through the unchanged decoder architecture; z is never replaced by the 16-d projection. Clustering uses h = z @ W.T + b where W (16x32) and b (16) are initialized from the per-checkpoint Train PCA components and mean. h feeds Student-t soft assignments q against K centers mu (Kx16). L_KL = KL(q || detach(P)) must propagate gradients through q, mu, h, W, b, z, and back into the encoder."
+
+idec_architecture:
+  encoder_output: "z with shape (batch, 32)"
+  reconstruction_path: "z (original 32-d latent) -> unchanged Decoder -> (batch, 7, 115) reconstruction"
+  clustering_projection_path: "z -> Linear(32 -> 16) -> h (batch, 16) -> Student-t assignment to K centers"
+  projection_initialization: "Linear weight W (16, 32) initialized to the checkpoint's Train PCA components_; bias b (16) initialized to -(components_ @ mean_). PCA parameters are initialization only and are not refit during IDEC training."
+  reconstruction_preserves_original_latent: true
+  clustering_uses_pca_projection: true
+  exact_path_required_in_future_implementation: true
 
 training:
-  status: "BLOCKED"
+  status: "REGISTERED_NOT_AUTHORIZED"
+  execution_allowed: false
+  blocked_reason: "IDEC training is not authorized in this task; weight_decay remains PENDING_APPROVAL."
   fit_split: "train"
-  allowed_selection_split: "validation_subperiods.selection"
-  forbidden_selection_splits: ["calibration", "threshold", "test"]
-  optimizer: "PENDING_APPROVAL"
-  learning_rate: "PENDING_APPROVAL"
+  eligible_population: "Train active-final-day windows (day_mask[:, -1] == 2)"
+  optimizer: "AdamW"
+  learning_rates:
+    encoder_and_decoder: 0.0001
+    projection_and_cluster_centers: 0.001
   weight_decay: "PENDING_APPROVAL"
-  batch_size: "PENDING_APPROVAL"
-  max_epochs: "PENDING_APPROVAL"
-  early_stopping_patience: "PENDING_APPROVAL"
-  early_stopping_metric: "PENDING_APPROVAL"
-  gradient_clip_norm: "PENDING_APPROVAL"
-  target_update_interval: "PENDING_APPROVAL"
-  initialization_from_layer2_checkpoint: "PENDING_APPROVAL"
-  trainable_parameters: "PENDING_APPROVAL"
+  batch_size: 512
+  max_epochs: 20
+  gradient_clip_norm: 1.0
+  assignment_change_stop:
+    threshold_fraction: 0.001
+    threshold_display: "0.1%"
+    rule: "Stop after an epoch when the fraction of eligible Train active-final-day windows whose hard assignment differs from the preceding epoch is <= 0.1%; compare consecutive full-population hard assignments; no patience and no hidden stopping rule."
+    measured_on: "full eligible Train active-final-day population"
+    comparison: "consecutive full-population hard assignments"
+    patience: null
+    hidden_patience: false
+  early_stopping_patience: null
+  early_stopping_metric: "full_population_assignment_change_fraction"
+  target_update_interval: 1
+  target_update_interval_epochs: 1
+  target_update_policy: "Update detached target P every epoch from the current soft assignments."
+  student_t_alpha: 1
+  initialization_from_layer2_checkpoint: true
+  trainable_parameters:
+    - "encoder"
+    - "decoder"
+    - "pca_initialized_32_to_16_projection"
+    - "student_t_cluster_centers"
+  initialization_from_layer2_checkpoint_rule: "Initialize encoder/decoder from each frozen Layer 2 checkpoint, PCA projection independently per checkpoint from Train active-final-day latents, and cluster centers from each checkpoint's Train PCA-projected K-means initialization."
+  reconstruction_loss_unchanged: true
+  invalid_or_unavailable_day_weight_in_reconstruction_loss: 0.0
 
 missing_data_rules:
   day_mask_codes:
@@ -220,6 +352,7 @@ reporting_and_aggregation:
   report_every_checkpoint_seed: true
   never_select_single_checkpoint: true
   per_seed_metrics_and_diagnostics: true
+  no_user_ids_in_aggregate_manifests: true
   aggregate_metrics:
     - "arithmetic_mean"
     - "sample_std_ddof_1"
@@ -228,29 +361,29 @@ reporting_and_aggregation:
   sample_std_ddof: 1
   missing_or_unavailable_diagnostic_policy: "Report explicitly as unavailable/NaN; never silently drop a checkpoint, seed, K, or row."
 
-score_2_proposed:
-  status: "PROPOSED_NOT_IMPLEMENTED"
+score_2_registered:
+  status: "REGISTERED_NOT_IMPLEMENTED"
   implementation_allowed: false
   score_label: "Score 2"
   name: "Personalized Cluster-Assignment Drift"
-  definition: "Jensen-Shannon divergence between the current window's soft cluster assignment and the user's own causal historical mean assignment."
+  definition: "Jensen-Shannon divergence with log base 2 between the current window's soft cluster assignment and the same user's causal historical mean soft assignment over active observations t-28..t-7."
   current_assignment: "q_{u,t} from frozen checkpoint, frozen PCA projection, and frozen cluster centers for window ending at t."
+  jsd_log_base: 2
   historical_reference:
-    offsets_days: [7, 14, 21, 28]
-    maximum_reference_windows: 4
-    minimum_reference_windows: 2
-    non_overlapping_windows: true
-    latest_end_date_rule: "<= t-7"
-    no_future_or_current_windows: true
+    lookback_start_offset_days: -28
+    lookback_end_offset_days: -7
+    inclusion_rule: "Same-user eligible active observations with end dates in [t-28, t-7] inclusive."
+    aggregation: "Arithmetic mean of the historical soft assignments."
+    current_window_excluded: true
+    future_windows_excluded: true
+    minimum_distinct_eligible_historical_active_user_days: 2
     no_backfill: true
-    frozen_parameters_during_validation_and_test: true
-  normalization_rule: "Validate each soft assignment as finite, non-negative, and already summing to 1; historical reference is its arithmetic mean over valid non-overlapping windows; do not renormalize after validation; violations yield NaN with available=False."
-  jsd_log_base: "PENDING_APPROVAL"
-  missing_history_rule: "Fewer than 2 valid non-overlapping historical windows yields NaN with available=False; never backfill from future or overlapping windows."
-  incomplete_history_rule: "An incomplete scheduled reference set with fewer than 2 valid windows yields NaN with available=False."
-  zero_activity_policy: "PENDING_APPROVAL"
-  zero_activity_safe_default: "Inactive or invalid final day is ineligible (NaN, available=False); zero-activity days are never silently relabelled active or zero-filled."
-  unavailable_representation: "NaN with available=False; never zero-filled and never silently dropped."
+  normalization_rule: "Validate each soft assignment as finite, non-negative, and already summing to 1; use its arithmetic mean over valid historical active observations; do not renormalize after validation; violations yield NaN with available=False."
+  unavailable_rules:
+    current_inactive_or_invalid_endpoint: "Inactive (zero-activity) or invalid current endpoint yields NaN with available=False."
+    insufficient_history: "Fewer than 2 distinct eligible historical active user-days yields NaN with available=False."
+    missing_or_nonfinite_required_input: "NaN with available=False."
+    unavailable_representation: "NaN with available=False; never zero-filled and never silently dropped."
   label_usage: "Forbidden."
   module_design_only: "src/insider_threat_detection/scoring/assignment_drift.py"
 
@@ -291,6 +424,10 @@ downstream_design_only:
     proposed_not_approved:
       - "missing-score weight renormalization"
       - "equal-weight mean"
+    calibration_status: "PENDING_APPROVAL"
+    missing_score_fusion_status: "PENDING_APPROVAL"
+    equal_weight_fusion_status: "PENDING_APPROVAL"
+    threshold_selection_status: "PENDING_APPROVAL"
     unavailable_representation: "NaN with available=False"
     alert_budget_status: "PENDING_AUTHORITATIVE_ALERT_BUDGET"
     explicit_alert_budget: null
@@ -302,11 +439,16 @@ reproducibility:
   downstream_seed_selects_checkpoint: false
   record_config_and_checkpoint_hashes: true
   record_environment: true
+  output_root: "data/processed/idec_pca_kmeans_stability"
   output_root_requires_fresh_run_directory: true
   overwrite_existing_artifacts: false
-  deterministic_mode: "PENDING_APPROVAL"
-  pca_random_state_rule: "PENDING_APPROVAL"
-  kmeans_random_state_rule: "PENDING_APPROVAL"
+  deterministic_mode: "Explicit deterministic subsampling and per-fit K-means random_state; deterministic full-SVD PCA; software and hardware recorded."
+  pca_random_state_rule: "Not used; full SVD PCA is deterministic."
+  kmeans_random_state_rule: "Per-fit SeedSequence([downstream_seed, checkpoint_seed, candidate_k, subsample_index]).generate_state(1, dtype=uint32)[0]."
+  latent_binding_check:
+    sample_count: 64
+    max_abs_diff_tolerance: 0.01
+    rule: "Deterministically sample evenly spaced Train active-final-day windows, encode them with the frozen checkpoint, and verify the saved historical train_latents.npz values agree within tolerance."
   software_versions_at_config_preparation:
     python: "3.14.4"
     torch: "2.15.0+cu132"
@@ -316,57 +458,29 @@ reproducibility:
     pyyaml: "6.0.4"
 
 acceptance_criteria:
-  status: "PENDING_APPROVAL"
+  status: "APPROVED"
   structural_requirements:
     all_five_checkpoints_evaluated_independently: true
     per_seed_plus_arithmetic_mean_sample_std_ddof1_min_max_and_diagnostics: true
     empty_clusters_invalid: true
     singleton_and_very_small_clusters_reported_separately: true
     label_isolation_and_test_sealing_verified: true
-  values_pending_approval:
-    stability_ari_minimum: "PENDING_APPROVAL"
-    minimum_acceptable_cluster_size: "PENDING_APPROVAL"
-    very_small_cluster_threshold: "PENDING_APPROVAL"
-    cluster_imbalance_limit: "PENDING_APPROVAL"
-    cluster_viability_criteria: "PENDING_APPROVAL"
-    overall_acceptance: "PENDING_APPROVAL"
+    cluster_constraints_pre_registered_and_immutable: true
+  values:
+    stability_ari_minimum: 0.8
+    minimum_cluster_size_fraction_of_fitting_population: 0.01
+    maximum_cluster_size_fraction_of_fitting_population: 0.60
+    every_pair_must_meet_stability_threshold: true
+    every_fitted_subsample_must_be_viable: true
+    all_five_checkpoints_must_satisfy_selected_k: true
+    selection_rule: "Smallest candidate K satisfying all stability and viability requirements across all five checkpoints."
+    no_acceptable_k_label: "NO_ACCEPTABLE_K"
+  pending_values:
+    idec_training_weight_decay: "PENDING_APPROVAL"
 
 pending_decisions:
-  pca:
-    - "scaling_before_pca: PENDING_APPROVAL"
-    - "whitening: PENDING_APPROVAL"
-    - "solver: PENDING_APPROVAL"
-    - "random_state_rule: PENDING_APPROVAL"
-  kmeans_and_stability:
-    - "kmeans_restart_count: PENDING_APPROVAL"
-    - "kmeans_initialization: PENDING_APPROVAL"
-    - "kmeans_sampling_rule: PENDING_APPROVAL"
-    - "stability_partition_source: PENDING_APPROVAL"
-    - "stability_partition_count: PENDING_APPROVAL"
-    - "stability_sampling_protocol: PENDING_APPROVAL"
-    - "stability_threshold: PENDING_APPROVAL"
-  cluster_diagnostics:
-    - "minimum_acceptable_cluster_size: PENDING_APPROVAL"
-    - "very_small_cluster_threshold: PENDING_APPROVAL"
-    - "imbalance_acceptance_threshold: PENDING_APPROVAL"
   idec_training:
-    - "optimizer: PENDING_APPROVAL"
-    - "learning_rate: PENDING_APPROVAL"
     - "weight_decay: PENDING_APPROVAL"
-    - "batch_size: PENDING_APPROVAL"
-    - "max_epochs: PENDING_APPROVAL"
-    - "early_stopping_patience: PENDING_APPROVAL"
-    - "early_stopping_metric: PENDING_APPROVAL"
-    - "gradient_clip_norm: PENDING_APPROVAL"
-    - "target_update_interval: PENDING_APPROVAL"
-    - "initialization_from_layer2_checkpoint: PENDING_APPROVAL"
-    - "trainable_parameters: PENDING_APPROVAL"
-    - "student_t_alpha: PENDING_APPROVAL"
-    - "clustering_representation_and_pca_gradient_flow: PENDING_APPROVAL"
-    - "deterministic_mode: PENDING_APPROVAL"
-  score_2:
-    - "jsd_log_base: PENDING_APPROVAL"
-    - "zero_activity_policy: PENDING_APPROVAL"
   contrastive_history_mismatch:
     - "augmentations: PENDING_APPROVAL"
     - "pair_construction: PENDING_APPROVAL"
@@ -378,8 +492,10 @@ pending_decisions:
     - "reclustering: PENDING_APPROVAL"
     - "score_3_formula_and_availability: PENDING_APPROVAL"
   score_fusion:
+    - "calibration: PENDING_APPROVAL"
     - "missing_score_policy: PENDING_APPROVAL"
     - "missing_score_weight_renormalization: PENDING_APPROVAL"
     - "equal_weight_mean: PENDING_APPROVAL"
+    - "threshold_selection: PENDING_APPROVAL"
     - "alert_budget_status: PENDING_AUTHORITATIVE_ALERT_BUDGET"
     - "explicit_alert_budget: null"
