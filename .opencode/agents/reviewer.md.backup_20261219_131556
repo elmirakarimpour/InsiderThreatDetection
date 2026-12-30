@@ -1,0 +1,56 @@
+﻿permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+
+  - action: shell
+    resource: "*"
+    effect: deny
+
+  - action: read
+    resource: "*"
+    effect: deny
+
+  - action: read
+    resource: "data/processed/personal_profile_v3/validation_personal_daily_scores.csv.gz"
+    effect: allow
+
+  - action: read
+    resource: "data/processed/personal_profile_v3/train_user_feature_profiles.csv.gz"
+    effect: allow
+
+  - action: read
+    resource: "data/interim/cert_r52_validation_panel_ratiofixed.csv.gz"
+    effect: allow
+
+  - action: read
+    resource: "scripts/audits/personal_profile_v3_readonly_audit.py"
+    effect: allow
+
+  - action: read
+    resource: "*insiders.csv"
+    effect: deny
+
+  - action: read
+    resource: "data/*test*"
+    effect: deny
+
+  - action: glob
+    resource: "*"
+    effect: deny
+
+  - action: grep
+    resource: "*"
+    effect: deny
+
+  - action: external_directory
+    resource: "*"
+    effect: deny
+
+  - action: subagent
+    resource: "*"
+    effect: deny
+
+  - action: shell
+    resource: "python scripts/audits/personal_profile_v3_readonly_audit.py"
+    effect: allow
