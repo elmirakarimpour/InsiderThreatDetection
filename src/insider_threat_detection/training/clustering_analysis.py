@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import scipy
+import scipy.stats
 import sklearn
 import torch
 import yaml
@@ -116,6 +117,15 @@ class CheckpointSpec:
 
 
 @dataclass(frozen=True)
+class PcaProjectionSpec:
+    """Registered historical per-checkpoint PCA projection artifact."""
+
+    seed: int
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class ClusteringAnalysisConfig:
     """Immutable configuration read from the committed YAML files."""
 
@@ -153,6 +163,12 @@ class ClusteringAnalysisConfig:
     latent_binding_sample_count: int
     latent_binding_max_abs_diff: float
     inactive_endpoint_limitation: str
+    selected_k: int
+    full_train_fit_id: int
+    full_population_pca_source_run: str
+    full_population_pca_report_sha256: str
+    full_population_pca_artifacts: tuple[PcaProjectionSpec, ...]
+    full_population_diagnostics_output_root: Path
     checkpoints: tuple[CheckpointSpec, ...]
 
 
@@ -203,12 +219,17 @@ def load_clustering_analysis_config(
         "IDEC config must authorize the PCA/K-means/stability analysis stage.",
     )
     authorized = idec_document.get("authorized_steps")
+    required_authorized = {
+        "pca_fitting",
+        "kmeans",
+        "stability_analysis",
+        "full_population_kmeans_initialization",
+        "label_free_cluster_diagnostics",
+    }
     _require(
         isinstance(authorized, list)
-        and {"pca_fitting", "kmeans", "stability_analysis"}.issubset(
-            set(authorized)
-        ),
-        "IDEC config is missing authorized PCA/K-means/stability steps.",
+        and required_authorized.issubset(set(authorized)),
+        "IDEC config is missing authorized PCA/K-means/stability/diagnostic steps.",
     )
     blocked = idec_document.get("blocked_steps")
     _require(
@@ -225,7 +246,7 @@ def load_clustering_analysis_config(
     )
     _require(
         str(idec_document.get("execution_scope"))
-        == "train_only_pca_kmeans_stability_analysis",
+        == "train_only_pca_kmeans_stability_and_full_population_diagnostics",
         "Unexpected IDEC execution scope.",
     )
     _require(
@@ -441,6 +462,143 @@ def load_clustering_analysis_config(
         "Contract cluster viability settings disagree with IDEC config.",
     )
 
+    selected_k = int(idec_document.get("selected_k", -1))
+    _require(selected_k == 5, "Selected K must be fixed at 5 for registered diagnostics.")
+    full_initialization = _require_mapping(
+        idec_document.get("full_population_kmeans_initialization"),
+        "full_population_kmeans_initialization",
+    )
+    diagnostics_section = _require_mapping(
+        idec_document.get("full_population_cluster_diagnostics"),
+        "full_population_cluster_diagnostics",
+    )
+    contract_full = _require_mapping(
+        contract_idec.get("full_population_kmeans_initialization"),
+        "contract.idec.full_population_kmeans_initialization",
+    )
+    contract_diagnostics = _require_mapping(
+        contract_idec.get("full_population_cluster_diagnostics"),
+        "contract.idec.full_population_cluster_diagnostics",
+    )
+    _require(
+        full_initialization.get("status") == "APPROVED_FOR_EXECUTION"
+        and contract_full.get("status") == "APPROVED_FOR_EXECUTION"
+        and diagnostics_section.get("status") == "APPROVED_FOR_EXECUTION"
+        and contract_diagnostics.get("status") == "APPROVED_FOR_EXECUTION",
+        "Full-population initialization and diagnostics must be approved.",
+    )
+    _require(
+        int(contract_idec.get("selected_k", -1)) == selected_k
+        and int(full_initialization.get("k", -1)) == selected_k
+        and int(contract_full.get("k", -1)) == selected_k,
+        "Contract and IDEC config selected K disagree.",
+    )
+    full_train_fit_id = int(full_initialization.get("full_train_fit_id", -1))
+    _require(
+        full_train_fit_id == 5
+        and full_initialization.get("full_train_fit_id_reserved") is True
+        and int(contract_full.get("full_train_fit_id", -1)) == full_train_fit_id
+        and contract_full.get("full_train_fit_id_reserved") is True,
+        "full_train_fit_id must be reserved as 5.",
+    )
+    _require(
+        full_initialization.get("do_not_reuse_stability_subsample_centers") is True
+        and full_initialization.get("uses_frozen_latent_representations") is True
+        and full_initialization.get("uses_registered_pca_projection") is True
+        and full_initialization.get("fit_split") == "train",
+        "Full-population initialization must use frozen Train latents and PCA.",
+    )
+    for key in (
+        "initialization",
+        "restart_count_n_init",
+        "max_iter",
+        "tolerance_tol",
+        "algorithm",
+        "copy_x",
+        "verbose",
+        "scikit_learn_version",
+    ):
+        _require(
+            full_initialization.get(key) == contract_full.get(key),
+            f"Contract full-population K-means setting disagrees: {key}.",
+        )
+    _require(
+        full_initialization.get("initialization") == kmeans_initialization
+        and int(full_initialization.get("restart_count_n_init", -1)) == kmeans_n_init
+        and int(full_initialization.get("max_iter", -1)) == kmeans_max_iter
+        and float(full_initialization.get("tolerance_tol", -1.0)) == kmeans_tol
+        and full_initialization.get("algorithm") == kmeans_algorithm
+        and full_initialization.get("copy_x") is kmeans_copy_x
+        and full_initialization.get("verbose") == kmeans_verbose
+        and str(full_initialization.get("scikit_learn_version")) == expected_sklearn,
+        "Full-population K-means settings must match registered K-means settings.",
+    )
+    pca_source_run = str(full_initialization.get("pca_projection_source_run"))
+    pca_report_sha = str(full_initialization.get("pca_projection_report_sha256"))
+    _require(
+        pca_source_run == str(contract_full.get("pca_projection_source_run"))
+        and pca_report_sha == str(contract_full.get("pca_projection_report_sha256"))
+        and len(pca_report_sha) == 64,
+        "PCA projection source run/report hash must match contract.",
+    )
+    pca_entries_raw = full_initialization.get("pca_projection_artifacts")
+    contract_pca_entries_raw = contract_full.get("pca_projection_artifacts")
+    _require(
+        isinstance(pca_entries_raw, list)
+        and isinstance(contract_pca_entries_raw, list)
+        and len(pca_entries_raw) == 5
+        and len(contract_pca_entries_raw) == 5,
+        "Exactly five registered PCA artifacts are required.",
+    )
+    pca_specs: list[PcaProjectionSpec] = []
+    contract_pca_map = {
+        int(item["seed"]): (str(item["path"]), str(item["sha256"]))
+        for item in contract_pca_entries_raw
+    }
+    for item in pca_entries_raw:
+        entry = _require_mapping(item, "PCA artifact entry")
+        seed = int(entry["seed"])
+        path = str(entry["path"])
+        digest = str(entry["sha256"])
+        _require(
+            path == f"pca_seed_{seed}.npz"
+            and len(digest) == 64
+            and all(character in "0123456789abcdef" for character in digest)
+            and contract_pca_map.get(seed) == (path, digest),
+            f"Registered PCA artifact mismatch for seed {seed}.",
+        )
+        pca_specs.append(PcaProjectionSpec(seed=seed, path=path, sha256=digest))
+    _require(
+        tuple(spec.seed for spec in pca_specs) == (42, 43, 44, 45, 46),
+        "Registered PCA artifacts must be ordered by seeds [42, 43, 44, 45, 46].",
+    )
+    _require(
+        diagnostics_section.get("independent_per_checkpoint") is True
+        and diagnostics_section.get("train_only") is True
+        and diagnostics_section.get("labels_and_answers_forbidden") is True
+        and diagnostics_section.get("uses_fresh_full_population_kmeans_assignments") is True
+        and diagnostics_section.get("never_select_single_checkpoint") is True
+        and contract_diagnostics.get("independent_per_checkpoint") is True
+        and contract_diagnostics.get("train_only") is True
+        and contract_diagnostics.get("labels_and_answers_forbidden") is True
+        and contract_diagnostics.get("uses_fresh_full_population_kmeans_assignments") is True
+        and contract_diagnostics.get("never_select_single_checkpoint") is True,
+        "Diagnostics must remain Train-only, label-free, and per-checkpoint.",
+    )
+    diagnostics_output_root = _resolve_path(
+        base,
+        str(diagnostics_section.get("output_root", contract_diagnostics.get("output_root", ""))),
+    )
+    _require(
+        str(diagnostics_section.get("output_root"))
+        == str(contract_diagnostics.get("output_root"))
+        and diagnostics_section.get("output_root_requires_fresh_run_directory") is True
+        and diagnostics_section.get("overwrite_existing_artifacts") is False
+        and contract_diagnostics.get("output_root_requires_fresh_run_directory") is True
+        and contract_diagnostics.get("overwrite_existing_artifacts") is False,
+        "Diagnostics output root must be fresh-run-only and match contract.",
+    )
+
     downstream_seed = int(idec_document["downstream_seed"])
     _require(
         downstream_seed == int(contract_idec["downstream_seed"]["value"]),
@@ -490,6 +648,12 @@ def load_clustering_analysis_config(
         latent_binding_sample_count=binding_count,
         latent_binding_max_abs_diff=binding_tolerance,
         inactive_endpoint_limitation=limitation,
+        selected_k=selected_k,
+        full_train_fit_id=full_train_fit_id,
+        full_population_pca_source_run=pca_source_run,
+        full_population_pca_report_sha256=pca_report_sha,
+        full_population_pca_artifacts=tuple(pca_specs),
+        full_population_diagnostics_output_root=diagnostics_output_root,
         checkpoints=tuple(checkpoints),
     )
 
@@ -1409,6 +1573,1004 @@ def select_common_k(
     if acceptable:
         return acceptable[0], "SELECTED"
     return None, "NO_ACCEPTABLE_K"
+
+
+FULL_TRAIN_FIT_ID = 5
+BEHAVIORAL_FEATURE_COUNT = 112
+CONTEXT_FEATURE_NAMES = (
+    "is_weekend",
+    "day_of_week_sin",
+    "day_of_week_cos",
+)
+
+
+def derive_full_population_kmeans_random_state(
+    *,
+    downstream_seed: int,
+    checkpoint_seed: int,
+    k: int,
+    full_train_fit_id: int = FULL_TRAIN_FIT_ID,
+) -> int:
+    """Derive the reserved full-population K-means random state."""
+    if int(full_train_fit_id) != FULL_TRAIN_FIT_ID:
+        raise ValueError(
+            f"full_train_fit_id is reserved as {FULL_TRAIN_FIT_ID}; "
+            f"got {full_train_fit_id}."
+        )
+    seed_sequence = np.random.SeedSequence(
+        [
+            int(downstream_seed),
+            int(checkpoint_seed),
+            int(k),
+            int(full_train_fit_id),
+        ]
+    )
+    return int(seed_sequence.generate_state(1, dtype=np.uint32)[0])
+
+
+@dataclass(frozen=True)
+class RegisteredPcaProjection:
+    """Verified historical PCA projection usable for full-population fits."""
+
+    seed: int
+    artifact_path: Path
+    artifact_sha256: str
+    components: np.ndarray
+    mean: np.ndarray
+
+
+def load_registered_pca_projection(
+    spec: PcaProjectionSpec,
+    config: ClusteringAnalysisConfig,
+) -> RegisteredPcaProjection:
+    """Verify and load one registered per-checkpoint PCA projection."""
+    source_dir = _resolve_path(config.root, config.full_population_pca_source_run)
+    report_path = source_dir / "pca_report.json"
+    if not report_path.is_file():
+        raise FileNotFoundError(f"Registered PCA report not found: {report_path}")
+    actual_report_sha = sha256_file(report_path)
+    if actual_report_sha != config.full_population_pca_report_sha256:
+        raise ValueError(
+            "Registered PCA report SHA-256 mismatch: expected "
+            f"{config.full_population_pca_report_sha256}, got {actual_report_sha}."
+        )
+    artifact_path = source_dir / spec.path
+    if not artifact_path.is_file():
+        raise FileNotFoundError(
+            f"Registered PCA projection artifact not found: {artifact_path}"
+        )
+    actual_artifact_sha = sha256_file(artifact_path)
+    if actual_artifact_sha != spec.sha256:
+        raise ValueError(
+            f"Registered PCA artifact SHA-256 mismatch for seed {spec.seed}: "
+            f"expected {spec.sha256}, got {actual_artifact_sha}."
+        )
+    with np.load(artifact_path, allow_pickle=False) as archive:
+        required = {"components", "mean"}
+        if not required.issubset(set(archive.files)):
+            raise ValueError(
+                f"PCA artifact {artifact_path.name} is missing keys: "
+                f"{sorted(required - set(archive.files))}."
+            )
+        components = np.asarray(archive["components"], dtype=np.float64)
+        mean = np.asarray(archive["mean"], dtype=np.float64)
+    expected_components = (
+        config.pca_output_dimension,
+        config.pca_input_dimension,
+    )
+    if components.shape != expected_components:
+        raise ValueError(
+            f"Unexpected PCA components shape for seed {spec.seed}: "
+            f"{components.shape}."
+        )
+    if mean.shape != (config.pca_input_dimension,):
+        raise ValueError(
+            f"Unexpected PCA mean shape for seed {spec.seed}: {mean.shape}."
+        )
+    if not (np.isfinite(components).all() and np.isfinite(mean).all()):
+        raise ValueError(
+            f"Registered PCA projection for seed {spec.seed} is non-finite."
+        )
+    return RegisteredPcaProjection(
+        seed=spec.seed,
+        artifact_path=artifact_path,
+        artifact_sha256=actual_artifact_sha,
+        components=components,
+        mean=mean,
+    )
+
+
+def project_with_registered_pca(
+    active_latents: np.ndarray,
+    projection: RegisteredPcaProjection,
+    *,
+    expected_input_dimension: int,
+    expected_output_dimension: int,
+) -> np.ndarray:
+    """Apply the frozen per-checkpoint PCA projection without refitting."""
+    values = np.asarray(active_latents, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != expected_input_dimension:
+        raise ValueError("Active latent matrix has an unexpected shape.")
+    if projection.components.shape != (
+        expected_output_dimension,
+        expected_input_dimension,
+    ) or projection.mean.shape != (expected_input_dimension,):
+        raise ValueError("Registered PCA projection dimensions disagree.")
+    if not np.isfinite(values).all():
+        raise ValueError("Active latents contain non-finite values.")
+    projected = (values - projection.mean) @ projection.components.T
+    if projected.shape != (values.shape[0], expected_output_dimension):
+        raise ValueError("Projected matrix has an unexpected shape.")
+    if not np.isfinite(projected).all():
+        raise FloatingPointError("Projected matrix contains non-finite values.")
+    return projected
+
+
+@dataclass(frozen=True)
+class FullPopulationKMeansFit:
+    """Fresh full-population K-means fit for one checkpoint."""
+
+    seed: int
+    random_state: int
+    centers: np.ndarray
+    labels: np.ndarray
+    inertia: float
+    n_iter: int
+    population_size: int
+    centers_sha256: str
+    artifact_path: Path
+    artifact_sha256: str
+    diagnostics: dict[str, Any]
+
+    def report_entry(self) -> dict[str, Any]:
+        return {
+            "checkpoint_seed": int(self.seed),
+            "k": int(self.centers.shape[0]),
+            "centers_shape": list(self.centers.shape),
+            "centers_sha256": self.centers_sha256,
+            "kmeans_random_state": int(self.random_state),
+            "full_train_fit_id": FULL_TRAIN_FIT_ID,
+            "population_size": int(self.population_size),
+            "inertia": float(self.inertia),
+            "n_iter": int(self.n_iter),
+            "artifact": {
+                "path": self.artifact_path.name,
+                "sha256": self.artifact_sha256,
+            },
+            "cluster_diagnostics": self.diagnostics,
+        }
+
+
+def fit_full_population_kmeans(
+    projected_active: np.ndarray,
+    *,
+    checkpoint_seed: int,
+    config: ClusteringAnalysisConfig,
+    output_dir: Path,
+) -> FullPopulationKMeansFit:
+    """Fit fresh full-population K-means with K=5 and reserved fit id 5."""
+    projected = np.asarray(projected_active, dtype=np.float64)
+    if projected.ndim != 2 or projected.shape[1] != config.pca_output_dimension:
+        raise ValueError("Projected active matrix has an unexpected shape.")
+    if projected.shape[0] < config.selected_k:
+        raise ValueError("Not enough full-population windows for K-means.")
+    if not np.isfinite(projected).all():
+        raise ValueError("Projected active matrix contains non-finite values.")
+    random_state = derive_full_population_kmeans_random_state(
+        downstream_seed=config.downstream_seed,
+        checkpoint_seed=checkpoint_seed,
+        k=config.selected_k,
+        full_train_fit_id=config.full_train_fit_id,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = KMeans(
+            n_clusters=config.selected_k,
+            init=config.kmeans_initialization,
+            n_init=config.kmeans_n_init,
+            max_iter=config.kmeans_max_iter,
+            tol=config.kmeans_tol,
+            verbose=config.kmeans_verbose,
+            random_state=random_state,
+            copy_x=config.kmeans_copy_x,
+            algorithm=config.kmeans_algorithm,
+        )
+        model.fit(projected)
+    warning_messages = [
+        f"{item.category.__name__}: {item.message}" for item in caught
+    ]
+    labels = np.asarray(model.labels_, dtype=np.int64)
+    centers = np.asarray(model.cluster_centers_, dtype=np.float64)
+    if labels.shape != (projected.shape[0],):
+        raise RuntimeError("Full-population KMeans returned unexpected labels shape.")
+    if centers.shape != (config.selected_k, config.pca_output_dimension):
+        raise RuntimeError("Full-population KMeans returned unexpected centers shape.")
+    if not (np.isfinite(labels).all() and np.isfinite(centers).all()):
+        raise FloatingPointError("Full-population KMeans produced non-finite output.")
+    diagnostics = compute_cluster_diagnostics(
+        labels,
+        candidate_k=config.selected_k,
+        minimum_cluster_fraction=config.minimum_cluster_fraction,
+        maximum_cluster_fraction=config.maximum_cluster_fraction,
+    )
+    diagnostics["convergence_warnings"] = warning_messages
+    artifact_path = output_dir / f"full_population_kmeans_seed_{checkpoint_seed}.npz"
+    if artifact_path.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite full-population K-means artifact: {artifact_path}"
+        )
+    np.savez(
+        artifact_path,
+        centers=centers,
+        labels=labels.astype(np.int32),
+        kmeans_random_state=np.asarray([random_state], dtype=np.uint32),
+        full_train_fit_id=np.asarray([config.full_train_fit_id], dtype=np.int32),
+        k=np.asarray([config.selected_k], dtype=np.int32),
+        inertia=np.asarray([float(model.inertia_)], dtype=np.float64),
+        n_iter=np.asarray([int(model.n_iter_)], dtype=np.int32),
+        population_size=np.asarray([projected.shape[0]], dtype=np.int64),
+    )
+    artifact_sha = sha256_file(artifact_path)
+    return FullPopulationKMeansFit(
+        seed=int(checkpoint_seed),
+        random_state=int(random_state),
+        centers=centers,
+        labels=labels,
+        inertia=float(model.inertia_),
+        n_iter=int(model.n_iter_),
+        population_size=int(projected.shape[0]),
+        centers_sha256=canonical_array_sha256(centers),
+        artifact_path=artifact_path,
+        artifact_sha256=artifact_sha,
+        diagnostics=diagnostics,
+    )
+
+
+def _validate_label_vector(labels: np.ndarray, k: int) -> np.ndarray:
+    values = np.asarray(labels, dtype=np.int64)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("Cluster labels must be a non-empty 1D array.")
+    if int(values.min()) < 0 or int(values.max()) >= int(k):
+        raise ValueError("Cluster labels are outside [0, k).")
+    return values
+
+
+def compute_dominant_cluster_share_diagnostics(
+    labels: np.ndarray,
+    user_ids: np.ndarray,
+    *,
+    k: int,
+) -> dict[str, Any]:
+    """Aggregate per-user dominant-cluster share without exposing user IDs."""
+    label_array = _validate_label_vector(labels, k)
+    users = np.asarray(user_ids, dtype=str)
+    if users.shape != label_array.shape:
+        raise ValueError("labels and user_ids must have identical shapes.")
+    if any(not value.strip() for value in users.tolist()):
+        raise ValueError("user_ids contains an empty identifier.")
+    unique_users, user_codes = np.unique(users, return_inverse=True)
+    counts = np.zeros((len(unique_users), int(k)), dtype=np.int64)
+    np.add.at(counts, (user_codes, label_array), 1)
+    totals = counts.sum(axis=1)
+    if np.any(totals <= 0):
+        raise RuntimeError("Dominant-cluster aggregation found an empty user.")
+    dominant_counts = counts.max(axis=1)
+    shares = dominant_counts.astype(np.float64) / totals.astype(np.float64)
+    quantiles = np.percentile(shares, [5, 25, 50, 75, 95], method="linear")
+    return {
+        "eligible_user_count": len(unique_users),
+        "quantile_method": "numpy.percentile linear interpolation",
+        "mean": float(np.mean(shares)),
+        "minimum": float(np.min(shares)),
+        "maximum": float(np.max(shares)),
+        "q05": float(quantiles[0]),
+        "q1": float(quantiles[1]),
+        "median": float(quantiles[2]),
+        "q3": float(quantiles[3]),
+        "q95": float(quantiles[4]),
+        "no_user_id_feature_or_export": True,
+    }
+
+
+def iso_week_ordinals(window_end_dates: Sequence[str] | np.ndarray) -> np.ndarray:
+    """Map ISO calendar dates to integer Monday-based week ordinals."""
+    dates = pd.to_datetime(
+        pd.Series(window_end_dates),
+        format="%Y-%m-%d",
+        errors="raise",
+    )
+    if dates.isna().any():
+        raise ValueError("window_end_dates contains missing or invalid dates.")
+    mondays = dates - pd.to_timedelta(dates.dt.day_of_week, unit="D")
+    epoch_monday = pd.Timestamp("1970-01-05")
+    ordinals = ((mondays - epoch_monday).dt.days // 7).to_numpy(dtype=np.int64)
+    return ordinals
+
+
+def compute_weekly_cluster_switch_diagnostics(
+    labels: np.ndarray,
+    user_ids: np.ndarray,
+    week_ordinals: np.ndarray,
+    *,
+    k: int,
+) -> dict[str, Any]:
+    """Compute consecutive-week cluster switch rate without bridging gaps."""
+    label_array = _validate_label_vector(labels, k)
+    users = np.asarray(user_ids, dtype=str)
+    weeks = np.asarray(week_ordinals, dtype=np.int64)
+    if users.shape != label_array.shape or weeks.shape != label_array.shape:
+        raise ValueError("labels, user_ids, and week_ordinals must align.")
+    if any(not value.strip() for value in users.tolist()):
+        raise ValueError("user_ids contains an empty identifier.")
+    unique_users, user_codes = np.unique(users, return_inverse=True)
+    order = np.lexsort((weeks, user_codes))
+    sorted_users = user_codes[order]
+    sorted_weeks = weeks[order]
+    sorted_labels = label_array[order]
+    boundary = np.r_[
+        True,
+        (sorted_users[1:] != sorted_users[:-1])
+        | (sorted_weeks[1:] != sorted_weeks[:-1]),
+    ]
+    starts = np.flatnonzero(boundary)
+    ends = np.r_[starts[1:], len(sorted_labels)]
+    pair_users = sorted_users[starts]
+    pair_weeks = sorted_weeks[starts]
+    dominant = np.empty(len(starts), dtype=np.int64)
+    for index, (start, stop) in enumerate(zip(starts, ends)):
+        dominant[index] = int(
+            np.bincount(sorted_labels[start:stop], minlength=int(k)).argmax()
+        )
+    same_user = pair_users[1:] == pair_users[:-1]
+    week_difference = pair_weeks[1:] - pair_weeks[:-1]
+    consecutive = same_user & (week_difference == 1)
+    gap_events = same_user & (week_difference > 1)
+    eligible_pair_count = int(np.count_nonzero(consecutive))
+    switch_count = int(
+        np.count_nonzero(consecutive & (dominant[1:] != dominant[:-1]))
+    )
+    users_with_pair = int(
+        len(np.unique(pair_users[1:][consecutive]))
+        if eligible_pair_count
+        else 0
+    )
+    eligible_user_count = len(unique_users)
+    return {
+        "eligible_user_count": eligible_user_count,
+        "eligible_user_week_count": len(pair_weeks),
+        "eligible_consecutive_week_pair_count": eligible_pair_count,
+        "switch_count": switch_count,
+        "switch_rate": (
+            float(switch_count) / float(eligible_pair_count)
+            if eligible_pair_count > 0
+            else None
+        ),
+        "users_with_at_least_one_eligible_pair": users_with_pair,
+        "coverage_fraction_of_eligible_users": (
+            float(users_with_pair) / float(eligible_user_count)
+            if eligible_user_count > 0
+            else None
+        ),
+        "excluded_missing_week_gap_event_count": int(np.count_nonzero(gap_events)),
+        "excluded_missing_week_total_gap_count": int(
+            np.sum(week_difference[gap_events] - 1)
+        ),
+        "no_bridging_missing_weeks": True,
+        "no_user_id_feature_or_export": True,
+    }
+
+
+def compute_cramers_v_diagnostics(
+    labels: np.ndarray,
+    weekdays: np.ndarray,
+    *,
+    k: int,
+    weekday_count: int = 7,
+) -> dict[str, Any]:
+    """Compute Cramer's V on hard-cluster versus endpoint-weekday counts."""
+    label_array = _validate_label_vector(labels, k)
+    day_array = np.asarray(weekdays, dtype=np.int64)
+    if day_array.shape != label_array.shape:
+        raise ValueError("labels and weekdays must have identical shapes.")
+    if int(day_array.min()) < 0 or int(day_array.max()) >= int(weekday_count):
+        raise ValueError("weekdays are outside [0, weekday_count).")
+    table = np.zeros((int(k), int(weekday_count)), dtype=np.int64)
+    np.add.at(table, (label_array, day_array), 1)
+    population_size = int(table.sum())
+    if population_size <= 0:
+        raise ValueError("Contingency table is empty.")
+    row_sums = table.sum(axis=1, keepdims=True)
+    column_sums = table.sum(axis=0, keepdims=True)
+    expected = (
+        row_sums.astype(np.float64) @ column_sums.astype(np.float64)
+    ) / float(population_size)
+    positive = expected > 0.0
+    chi_square = float(
+        np.sum(
+            (table.astype(np.float64)[positive] - expected[positive]) ** 2
+            / expected[positive]
+        )
+    )
+    degrees_of_freedom = int((int(k) - 1) * (int(weekday_count) - 1))
+    minimum_dimension = min(int(k) - 1, int(weekday_count) - 1)
+    cramers_v = (
+        float(np.sqrt(chi_square / (float(population_size) * minimum_dimension)))
+        if minimum_dimension > 0
+        else None
+    )
+    return {
+        "contingency_table": [[int(value) for value in row] for row in table],
+        "cluster_axis": "rows_0_to_k_minus_1",
+        "weekday_axis": "columns_monday_0_to_sunday_6",
+        "chi_square": chi_square,
+        "degrees_of_freedom": degrees_of_freedom,
+        "population_size": population_size,
+        "minimum_dimension": minimum_dimension,
+        "cramers_v": cramers_v,
+    }
+
+
+def select_behavioral_feature_indices(
+    feature_columns: Sequence[str],
+    *,
+    context_features: Sequence[str] = CONTEXT_FEATURE_NAMES,
+) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """Select the 112 behavioral features, excluding context and user IDs."""
+    columns = [str(name) for name in feature_columns]
+    if len(set(columns)) != len(columns):
+        raise ValueError("feature_columns contains duplicates.")
+    excluded = {str(name) for name in context_features} | {"user_id"}
+    missing_context = {str(name) for name in context_features} - set(columns)
+    if missing_context:
+        raise ValueError(
+            "Context features missing from retained feature columns: "
+            f"{sorted(missing_context)}."
+        )
+    indices: list[int] = []
+    names: list[str] = []
+    for index, name in enumerate(columns):
+        if name in excluded:
+            continue
+        indices.append(index)
+        names.append(name)
+    if len(names) != BEHAVIORAL_FEATURE_COUNT:
+        raise ValueError(
+            f"Expected {BEHAVIORAL_FEATURE_COUNT} behavioral features; "
+            f"got {len(names)}."
+        )
+    if any(name in excluded for name in names):
+        raise ValueError("Context or user_id feature leaked into behavioral selection.")
+    return tuple(indices), tuple(names)
+
+
+def build_feature_group_local_indices(
+    feature_names: Sequence[str],
+    feature_groups: Sequence[Any],
+) -> dict[str, list[int]]:
+    """Map frozen feature groups onto selected behavioral feature indices."""
+    names = [str(name) for name in feature_names]
+    index_by_name = {name: index for index, name in enumerate(names)}
+    result: dict[str, list[int]] = {}
+    used: set[int] = set()
+    for group in feature_groups:
+        group_name = str(group.name)
+        group_features = [str(name) for name in group.features]
+        missing = [name for name in group_features if name not in index_by_name]
+        if missing:
+            raise ValueError(
+                f"Feature group {group_name!r} references non-behavioral "
+                f"features: {missing}."
+            )
+        indices = [index_by_name[name] for name in group_features]
+        overlap = used.intersection(indices)
+        if overlap:
+            raise ValueError(
+                f"Feature groups overlap on behavioral indices: {sorted(overlap)}."
+            )
+        used.update(indices)
+        result[group_name] = indices
+    if used != set(range(len(names))):
+        raise ValueError("Feature groups do not partition all behavioral features.")
+    return result
+
+
+def compute_feature_profile_diagnostics(
+    behavioral_features: np.ndarray,
+    labels: np.ndarray,
+    *,
+    k: int,
+    feature_names: Sequence[str],
+    group_local_indices: dict[str, list[int]],
+    context_features_excluded: Sequence[str] = CONTEXT_FEATURE_NAMES,
+) -> dict[str, Any]:
+    """Summarize original behavioral feature values per cluster unchanged."""
+    values = np.asarray(behavioral_features, dtype=np.float64)
+    label_array = _validate_label_vector(labels, k)
+    names = [str(name) for name in feature_names]
+    if values.ndim != 2 or values.shape[0] != label_array.size:
+        raise ValueError("behavioral_features must have shape (N, n_features).")
+    if values.shape[1] != len(names) or len(names) != BEHAVIORAL_FEATURE_COUNT:
+        raise ValueError("Behavioral feature matrix/name count must equal 112.")
+    forbidden = {str(name) for name in context_features_excluded} | {"user_id"}
+    if any(name in forbidden for name in names):
+        raise ValueError("Context features or user_id are forbidden in feature profiles.")
+    if not np.isfinite(values).all():
+        raise ValueError("Behavioral feature values contain non-finite values.")
+    flattened_groups = [
+        index for indices in group_local_indices.values() for index in indices
+    ]
+    if sorted(flattened_groups) != list(range(len(names))):
+        raise ValueError("Feature group indices do not partition behavioral features.")
+    population_feature_means = np.mean(values, axis=0)
+    clusters: list[dict[str, Any]] = []
+    for cluster in range(int(k)):
+        cluster_values = values[label_array == cluster]
+        size = int(cluster_values.shape[0])
+        if size == 0:
+            raise ValueError(f"Cluster {cluster} has no observations for profiles.")
+        means = np.mean(cluster_values, axis=0)
+        stds = (
+            np.std(cluster_values, axis=0, ddof=1)
+            if size > 1
+            else np.zeros(len(names), dtype=np.float64)
+        )
+        group_means = {
+            group_name: float(np.mean(means[indices]))
+            for group_name, indices in group_local_indices.items()
+        }
+        clusters.append(
+            {
+                "cluster": int(cluster),
+                "size": size,
+                "fraction": float(size) / float(label_array.size),
+                "feature_means": {
+                    name: float(means[index]) for index, name in enumerate(names)
+                },
+                "feature_std_ddof_1": {
+                    name: float(stds[index]) for index, name in enumerate(names)
+                },
+                "group_means": group_means,
+            }
+        )
+    return {
+        "feature_count": len(names),
+        "feature_names": names,
+        "context_features_excluded": [
+            str(name) for name in context_features_excluded
+        ],
+        "user_id_excluded": True,
+        "preprocessing_policy": (
+            "Stored Layer 2 input values used unchanged; no new scaling or transforms."
+        ),
+        "population_feature_means": {
+            name: float(population_feature_means[index])
+            for index, name in enumerate(names)
+        },
+        "population_group_means": {
+            group_name: float(np.mean(population_feature_means[indices]))
+            for group_name, indices in group_local_indices.items()
+        },
+        "clusters": clusters,
+    }
+
+
+def load_active_endpoint_behavioral_features(
+    population: TrainActivePopulation,
+    layer2_config: AutoencoderConfig,
+    *,
+    config: ClusteringAnalysisConfig,
+) -> tuple[np.ndarray, tuple[str, ...], dict[str, list[int]]]:
+    """Read unchanged endpoint-day behavioral features for active Train windows."""
+    feature_indices, feature_names = select_behavioral_feature_indices(
+        layer2_config.feature_columns,
+        context_features=layer2_config.context_features,
+    )
+    group_local = build_feature_group_local_indices(
+        feature_names,
+        layer2_config.feature_groups,
+    )
+    features = np.load(population.features_path, mmap_mode="r")
+    window_indices = np.load(population.window_indices_path, mmap_mode="r")
+    if features.ndim != 2 or features.shape[1] != len(layer2_config.feature_columns):
+        raise ValueError("Train features array has an unexpected shape.")
+    if (
+        window_indices.ndim != 2
+        or window_indices.shape[0] != population.total_windows
+    ):
+        raise ValueError("Train window_indices array has an unexpected shape.")
+    active_positions = np.asarray(population.active_window_positions, dtype=np.int64)
+    endpoint_rows = np.asarray(window_indices[active_positions, -1], dtype=np.int64)
+    if endpoint_rows.size != population.active_windows:
+        raise ValueError("Endpoint row selection shape mismatch.")
+    if int(endpoint_rows.min()) < 0 or int(endpoint_rows.max()) >= features.shape[0]:
+        raise ValueError("Endpoint rows are outside the Train feature array.")
+    selected = np.asarray(
+        features[
+            np.ix_(
+                endpoint_rows,
+                np.asarray(feature_indices, dtype=np.int64),
+            )
+        ],
+        dtype=np.float64,
+    )
+    expected_shape = (population.active_windows, BEHAVIORAL_FEATURE_COUNT)
+    if selected.shape != expected_shape:
+        raise ValueError(
+            f"Behavioral feature selection shape mismatch: {selected.shape}."
+        )
+    if not np.isfinite(selected).all():
+        raise ValueError("Selected behavioral features contain non-finite values.")
+    return selected, feature_names, group_local
+
+
+def run_full_population_diagnostics(
+    *,
+    root: str | Path | None = None,
+    idec_config_path: str | Path = DEFAULT_IDEC_CONFIG_PATH,
+    layer2_config_path: str | Path = DEFAULT_LAYER2_CONFIG_PATH,
+    contract_path: str | Path | None = None,
+) -> Path:
+    """Run Train-only full-population K-means and label-free diagnostics."""
+    started_at = datetime.now(timezone.utc)
+    started_monotonic = time.monotonic()
+    config = load_clustering_analysis_config(
+        root=root,
+        idec_config_path=idec_config_path,
+        layer2_config_path=layer2_config_path,
+        contract_path=contract_path,
+    )
+    if sklearn.__version__ != config.expected_sklearn_version:
+        raise RuntimeError(
+            "Pinned scikit-learn version mismatch: expected "
+            f"{config.expected_sklearn_version}, found {sklearn.__version__}."
+        )
+    git_before = collect_git_state(config.root)
+    layer2_config = load_autoencoder_config(
+        config.layer2_config_path,
+        root=config.root,
+        contract_path=config.contract_path,
+    )
+    if layer2_config.sha256 != config.layer2_config_sha256:
+        raise RuntimeError("Frozen Layer 2 config hash changed during loading.")
+    population = load_train_active_population(
+        layer2_config,
+        config.inactive_endpoint_limitation,
+    )
+    population_payload = population_report(population)
+    paths = sequence_split_paths(layer2_config, "train", root=layer2_config.root)
+    metadata = load_split_metadata(paths.metadata)
+    active_metadata = metadata.iloc[population.active_window_positions]
+    metadata_users = active_metadata["user_id"].astype(str).to_numpy(dtype=str)
+    if not np.array_equal(metadata_users, population.active_user_ids):
+        raise ValueError("Active metadata users disagree with population users.")
+    parsed_end_dates = pd.to_datetime(
+        active_metadata["window_end_date"],
+        format="%Y-%m-%d",
+        errors="raise",
+    )
+    if parsed_end_dates.isna().any():
+        raise ValueError("Active window_end_date contains invalid dates.")
+    weekdays = parsed_end_dates.dt.weekday.to_numpy(dtype=np.int64)
+    week_ordinals = iso_week_ordinals(active_metadata["window_end_date"])
+    behavioral_features, feature_names, group_local_indices = (
+        load_active_endpoint_behavioral_features(
+            population,
+            layer2_config,
+            config=config,
+        )
+    )
+
+    output_dir, run_id = create_fresh_run_directory(
+        config.full_population_diagnostics_output_root
+    )
+    pca_specs_by_seed = {
+        spec.seed: spec for spec in config.full_population_pca_artifacts
+    }
+    checkpoint_entries: list[dict[str, Any]] = []
+    artifact_records: list[dict[str, Any]] = []
+    for spec in config.checkpoints:
+        latents = load_checkpoint_latents(spec, config, population)
+        pca_spec = pca_specs_by_seed[spec.seed]
+        projection = load_registered_pca_projection(pca_spec, config)
+        projected = project_with_registered_pca(
+            latents.active_latents,
+            projection,
+            expected_input_dimension=config.pca_input_dimension,
+            expected_output_dimension=config.pca_output_dimension,
+        )
+        fit = fit_full_population_kmeans(
+            projected,
+            checkpoint_seed=spec.seed,
+            config=config,
+            output_dir=output_dir,
+        )
+        artifact_records.append(
+            {
+                "path": fit.artifact_path.name,
+                "sha256": fit.artifact_sha256,
+                "seed": int(spec.seed),
+                "kind": "full_population_kmeans_npz",
+            }
+        )
+        dominant_share = compute_dominant_cluster_share_diagnostics(
+            fit.labels,
+            population.active_user_ids,
+            k=config.selected_k,
+        )
+        weekly_switch = compute_weekly_cluster_switch_diagnostics(
+            fit.labels,
+            population.active_user_ids,
+            week_ordinals,
+            k=config.selected_k,
+        )
+        cramers_v = compute_cramers_v_diagnostics(
+            fit.labels,
+            weekdays,
+            k=config.selected_k,
+            weekday_count=7,
+        )
+        feature_profiles = compute_feature_profile_diagnostics(
+            behavioral_features,
+            fit.labels,
+            k=config.selected_k,
+            feature_names=feature_names,
+            group_local_indices=group_local_indices,
+            context_features_excluded=layer2_config.context_features,
+        )
+        checkpoint_entries.append(
+            {
+                "seed": int(spec.seed),
+                "checkpoint_path": spec.path,
+                "checkpoint_sha256": latents.checkpoint_sha256,
+                "train_latents_path": latents.train_latents_path.relative_to(
+                    config.root
+                ).as_posix(),
+                "train_latents_sha256": latents.train_latents_sha256,
+                "latent_binding_check": latents.binding_check,
+                "pca_projection": {
+                    "seed": int(pca_spec.seed),
+                    "path": pca_spec.path,
+                    "sha256": pca_spec.sha256,
+                    "source_run": config.full_population_pca_source_run,
+                    "pca_report_sha256": config.full_population_pca_report_sha256,
+                },
+                "full_population_kmeans": fit.report_entry(),
+                "diagnostics": {
+                    "dominant_cluster_share": dominant_share,
+                    "weekly_cluster_switch_rate": weekly_switch,
+                    "cramers_v": cramers_v,
+                    "feature_profiles": feature_profiles,
+                },
+            }
+        )
+
+    kmeans_report = {
+        "report_type": "train_only_full_population_kmeans_initialization_v1",
+        "created_at_utc": started_at.isoformat(),
+        "config_sha256": {
+            "idec_config": config.idec_config_sha256,
+            "contract": config.contract_sha256,
+            "layer2_config": config.layer2_config_sha256,
+        },
+        "feature_order_hash": population.feature_order_hash,
+        "population": population_payload,
+        "pca_projection_source": {
+            "source_run": config.full_population_pca_source_run,
+            "pca_report_sha256": config.full_population_pca_report_sha256,
+            "artifacts": [
+                {"seed": item.seed, "path": item.path, "sha256": item.sha256}
+                for item in config.full_population_pca_artifacts
+            ],
+        },
+        "settings": {
+            "k": config.selected_k,
+            "k_selection_status": "SELECTED",
+            "initialization": config.kmeans_initialization,
+            "restart_count_n_init": config.kmeans_n_init,
+            "max_iter": config.kmeans_max_iter,
+            "tolerance_tol": config.kmeans_tol,
+            "algorithm": config.kmeans_algorithm,
+            "copy_x": config.kmeans_copy_x,
+            "verbose": config.kmeans_verbose,
+            "scikit_learn_version": config.expected_sklearn_version,
+            "full_train_fit_id": config.full_train_fit_id,
+            "random_state_rule": (
+                "SeedSequence([downstream_seed, checkpoint_seed, K, "
+                "full_train_fit_id]).generate_state(1, dtype=uint32)[0] "
+                "with reserved full_train_fit_id = 5."
+            ),
+            "fit_population": "full_eligible_train_active_final_day_population",
+            "do_not_reuse_stability_subsample_centers": True,
+            "all_parameters_explicit": True,
+        },
+        "checkpoints": [
+            {
+                "seed": entry["seed"],
+                "full_population_kmeans": entry["full_population_kmeans"],
+                "pca_projection": entry["pca_projection"],
+            }
+            for entry in checkpoint_entries
+        ],
+        "no_user_ids_in_aggregate_report": True,
+    }
+    if not payload_has_no_user_id_keys(kmeans_report):
+        raise RuntimeError("Full-population K-means report contains user ID keys.")
+    kmeans_report_path = output_dir / "full_population_kmeans_report.json"
+    write_json(kmeans_report_path, kmeans_report)
+    kmeans_report_sha = sha256_file(kmeans_report_path)
+    artifact_records.append(
+        {
+            "path": kmeans_report_path.name,
+            "sha256": kmeans_report_sha,
+            "seed": None,
+            "kind": "full_population_kmeans_report",
+        }
+    )
+
+    diagnostics_report = {
+        "report_type": "train_only_full_population_label_free_cluster_diagnostics_v1",
+        "created_at_utc": started_at.isoformat(),
+        "config_sha256": {
+            "idec_config": config.idec_config_sha256,
+            "contract": config.contract_sha256,
+            "layer2_config": config.layer2_config_sha256,
+        },
+        "feature_order_hash": population.feature_order_hash,
+        "population": population_payload,
+        "diagnostic_scope": {
+            "split": "train",
+            "active_final_day_only": True,
+            "independent_per_checkpoint": True,
+            "never_select_single_checkpoint": True,
+            "uses_fresh_full_population_kmeans_assignments": True,
+            "labels_and_answers_forbidden": True,
+            "user_id_policy": (
+                "User IDs group windows for aggregate user and calendar-week "
+                "diagnostics only; never model features and never exported."
+            ),
+        },
+        "checkpoints": {
+            str(entry["seed"]): entry["diagnostics"] for entry in checkpoint_entries
+        },
+        "checkpoint_context": {
+            str(entry["seed"]): {
+                "checkpoint_sha256": entry["checkpoint_sha256"],
+                "train_latents_sha256": entry["train_latents_sha256"],
+                "pca_projection": entry["pca_projection"],
+                "full_population_kmeans": {
+                    "kmeans_random_state": entry["full_population_kmeans"][
+                        "kmeans_random_state"
+                    ],
+                    "centers_sha256": entry["full_population_kmeans"][
+                        "centers_sha256"
+                    ],
+                    "artifact": entry["full_population_kmeans"]["artifact"],
+                    "population_size": entry["full_population_kmeans"][
+                        "population_size"
+                    ],
+                },
+            }
+            for entry in checkpoint_entries
+        },
+        "no_user_ids_in_aggregate_report": True,
+    }
+    if not payload_has_no_user_id_keys(diagnostics_report):
+        raise RuntimeError("Diagnostics report contains user ID keys.")
+    diagnostics_report_path = output_dir / "cluster_diagnostics_report.json"
+    write_json(diagnostics_report_path, diagnostics_report)
+    diagnostics_report_sha = sha256_file(diagnostics_report_path)
+    artifact_records.append(
+        {
+            "path": diagnostics_report_path.name,
+            "sha256": diagnostics_report_sha,
+            "seed": None,
+            "kind": "full_population_cluster_diagnostics_report",
+        }
+    )
+
+    git_after = collect_git_state(config.root)
+    completed_at = datetime.now(timezone.utc)
+    software_versions, hardware = collect_environment()
+    manifest = {
+        "manifest_type": "idec_full_population_diagnostics_manifest_v1",
+        "run_id": run_id,
+        "status": "COMPLETED",
+        "execution_scope": (
+            "train_only_full_population_kmeans_initialization_and_label_free_diagnostics"
+        ),
+        "started_at_utc": started_at.isoformat(),
+        "completed_at_utc": completed_at.isoformat(),
+        "elapsed_seconds": float(time.monotonic() - started_monotonic),
+        "git": {
+            "before": git_before,
+            "after": git_after,
+            "dirty_working_tree_allowed_for_uncommitted_approved_work": True,
+        },
+        "config_hashes": {
+            "idec_config": {
+                "path": config.idec_config_path.relative_to(config.root).as_posix(),
+                "sha256": config.idec_config_sha256,
+            },
+            "contract": {
+                "path": config.contract_path.relative_to(config.root).as_posix(),
+                "sha256": config.contract_sha256,
+            },
+            "layer2_config": {
+                "path": config.layer2_config_path.relative_to(
+                    config.root
+                ).as_posix(),
+                "sha256": config.layer2_config_sha256,
+            },
+            "feature_order_hash": population.feature_order_hash,
+        },
+        "train_artifacts": population.train_artifact_hashes,
+        "pca_projection_source": kmeans_report["pca_projection_source"],
+        "checkpoints": checkpoint_entries,
+        "population": population_payload,
+        "reports": {
+            "full_population_kmeans_report": {
+                "path": kmeans_report_path.name,
+                "sha256": kmeans_report_sha,
+            },
+            "cluster_diagnostics_report": {
+                "path": diagnostics_report_path.name,
+                "sha256": diagnostics_report_sha,
+            },
+        },
+        "artifacts": artifact_records,
+        "software_versions": software_versions,
+        "hardware": hardware,
+        "privacy_and_leakage_audit": {
+            "labels_accessed": False,
+            "answers_directory_accessed": False,
+            "validation_split_accessed": False,
+            "test_split_accessed": False,
+            "label_based_metrics_computed": False,
+            "supervised_metrics_computed": False,
+            "label_based_ari_computed": False,
+            "f1_precision_recall_pr_auc_computed": False,
+            "user_ids_present_in_aggregate_outputs": False,
+            "user_ids_used_only_for_chronological_grouping": True,
+            "user_ids_never_model_features": True,
+            "idec_training_started": False,
+            "metrics_computed": [
+                "dominant_cluster_share",
+                "weekly_cluster_switch_rate",
+                "cramers_v",
+                "behavioral_feature_cluster_profiles",
+            ],
+        },
+    }
+    if not payload_has_no_user_id_keys(manifest):
+        raise RuntimeError("Full-population diagnostics manifest contains user ID keys.")
+    manifest_path = output_dir / "run_manifest.json"
+    write_json(manifest_path, manifest)
+    return manifest_path
+
+
+def main_full_population_diagnostics(
+    argv: Sequence[str] | None = None,
+) -> int:
+    """CLI for full-population K-means initialization and label-free diagnostics."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run Train-only full-population K-means center initialization and "
+            "label-free cluster diagnostics for all five frozen checkpoints."
+        )
+    )
+    parser.add_argument("--root", default=None)
+    parser.add_argument("--idec-config", default=DEFAULT_IDEC_CONFIG_PATH)
+    parser.add_argument("--layer2-config", default=DEFAULT_LAYER2_CONFIG_PATH)
+    parser.add_argument("--contract", default=None)
+    arguments = parser.parse_args(argv)
+    manifest_path = run_full_population_diagnostics(
+        root=arguments.root,
+        idec_config_path=arguments.idec_config,
+        layer2_config_path=arguments.layer2_config,
+        contract_path=arguments.contract,
+    )
+    print(manifest_path)
+    return 0
 
 
 def collect_git_state(root: Path) -> dict[str, Any]:

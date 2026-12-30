@@ -1,7 +1,6 @@
 import inspect
 import json
 import math
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,9 +13,9 @@ from insider_threat_detection.models.bilstm_autoencoder import BiLSTMAutoencoder
 from insider_threat_detection.training import unsupervised as unsupervised_module
 from insider_threat_detection.training.unsupervised import (
     CHECKPOINT_PATH,
+    TRAIN_FEATURES_PATH,
     ClusterCollapseError,
     StudentTClustering,
-    TRAIN_FEATURES_PATH,
     _save_idec_checkpoint,
     _select_cluster_count,
     build_cluster_reference,
@@ -42,6 +41,65 @@ def test_training_and_scoring_use_only_sequences():
     assert np.isfinite(scores).all()
 
 
+def test_idec_kl_is_pq_direction_with_detached_target_and_q_gradient():
+    from insider_threat_detection.training.idec_objective import (
+        compute_dec_target_distribution,
+        kl_divergence_pq,
+    )
+
+    q = torch.tensor(
+        [[0.2, 0.8, 0.0], [0.6, 0.4, 0.0], [0.1, 0.2, 0.7]],
+        dtype=torch.float64,
+    )
+    p_expected = compute_dec_target_distribution(q)
+    frequencies = q.sum(dim=0, keepdim=True)
+    numerator = q.pow(2) / frequencies
+    p_manual = numerator / numerator.sum(dim=1, keepdim=True)
+    assert torch.allclose(p_expected, p_manual, atol=1e-12)
+    assert torch.allclose(p_expected.sum(dim=1), torch.ones(3, dtype=torch.float64))
+    assert p_expected.requires_grad is False
+
+    p = torch.tensor(
+        [[0.7, 0.2, 0.1], [0.1, 0.6, 0.3]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    q_model = torch.tensor(
+        [[0.5, 0.3, 0.2], [0.2, 0.5, 0.3]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    loss = kl_divergence_pq(p, q_model)
+    expected = (
+        p.detach()
+        * (torch.log(p.detach()) - torch.log(q_model))
+    ).sum(dim=1).mean()
+    assert torch.allclose(loss, expected, atol=1e-12)
+    loss.backward()
+    assert p.grad is None
+    assert q_model.grad is not None
+    assert torch.isfinite(q_model.grad).all()
+    assert torch.any(q_model.grad.abs() > 0)
+
+    q_target = q_model.detach().clone().requires_grad_(True)
+    p_from_q = compute_dec_target_distribution(q_target)
+    assert p_from_q.requires_grad is False
+    detached_loss = kl_divergence_pq(p_from_q, q_target.detach())
+    assert torch.isfinite(detached_loss)
+    assert torch.allclose(
+        p_from_q.sum(dim=1),
+        torch.ones(p_from_q.shape[0], dtype=torch.float64),
+        atol=1e-12,
+    )
+    assert torch.allclose(
+        kl_divergence_pq(p.detach(), q_model.detach()),
+        expected.detach(),
+        atol=1e-12,
+    )
+    reverse = kl_divergence_pq(q_model.detach(), p.detach())
+    assert not torch.allclose(expected.detach(), reverse, atol=1e-6)
+
+
 def test_idec_student_t_soft_assign_sharpened_target_and_kl():
     torch.manual_seed(11)
     clustering = StudentTClustering(n_clusters=4, latent_size=3, alpha=1.0)
@@ -64,7 +122,7 @@ def test_idec_student_t_soft_assign_sharpened_target_and_kl():
     )
     kl = clustering.kl_divergence(p, q)
     assert torch.isfinite(kl)
-    assert float(kl) >= -1e-5
+    assert float(kl.detach()) >= -1e-5
     nearest, squared = clustering.nearest_cluster(latents)
     assert nearest.shape == (12,)
     assert squared.shape == (12,)

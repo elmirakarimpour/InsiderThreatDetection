@@ -36,8 +36,8 @@ def test_idec_config_and_contract_record_approved_rules_and_preserve_layer2():
         (PROJECT_ROOT / "configs" / "idec.yaml").read_text(encoding="utf-8")
     )
 
-    assert contract["contract_version"] == "1.4.0"
-    assert contract["contract_lineage"]["previous_version"] == "1.3.0"
+    assert contract["contract_version"] == "1.5.0"
+    assert contract["contract_lineage"]["previous_version"] == "1.4.0"
     assert (
         contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
         == "1.2.0"
@@ -52,11 +52,52 @@ def test_idec_config_and_contract_record_approved_rules_and_preserve_layer2():
         == "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
     )
     assert contract["idec"]["contract_version"] == config_idec_version(idec_yaml)
-    assert contract["idec"]["status"] == "APPROVED_FOR_PCA_KMEANS_STABILITY_ONLY"
+    assert (
+        contract["idec"]["status"]
+        == "APPROVED_FOR_PCA_KMEANS_STABILITY_AND_DIAGNOSTICS_ONLY"
+    )
+    assert contract["idec"]["contract_version"] == "idec_r52_v3"
     assert contract["idec"]["implementation_allowed"] is True
     assert "idec_training" in contract["idec"]["blocked_steps"]
     assert contract["idec"]["training"]["execution_allowed"] is False
-    assert contract["idec"]["training"]["weight_decay"] == "PENDING_APPROVAL"
+    assert contract["idec"]["training"]["weight_decay"] == {
+        "encoder_and_decoder": 0.00001,
+        "pca_initialized_projection": 0.00001,
+        "cluster_centers": 0.0,
+        "applied_via": "AdamW per-parameter-group weight_decay",
+        "parameter_group_rule": (
+            "Encoder and decoder network parameters use 1e-5; trainable "
+            "PCA-initialized 32-to-16 projection parameters use 1e-5; "
+            "Student-t cluster-center parameters use 0. Registered learning "
+            "rates and all other optimizer settings are preserved."
+        ),
+    }
+    assert contract["idec"]["training"]["execution_allowed"] is False
+    assert contract["idec"]["loss"]["kl_direction"].startswith("KL(P || Q)")
+    assert "P detached" in contract["idec"]["loss"]["kl_term"]
+    assert (
+        contract["idec"]["loss"]["target_distribution"]["formula"]
+        == "f_k = sum_i q_ik; p_ik = (q_ik^2 / f_k) / sum_j (q_ij^2 / f_j)"
+    )
+    assert "never computed from minibatches" in (
+        contract["idec"]["loss"]["target_distribution"]["population_scope"]
+    )
+    assert contract["idec"]["selected_k"] == 5
+    assert (
+        contract["idec"]["full_population_kmeans_initialization"][
+            "full_train_fit_id"
+        ]
+        == 5
+    )
+    assert (
+        contract["idec"]["full_population_cluster_diagnostics"][
+            "output_root"
+        ]
+        == "data/processed/idec_full_population_diagnostics"
+    )
+    assert "full_population_kmeans_initialization" in idec_yaml["authorized_steps"]
+    assert "label_free_cluster_diagnostics" in idec_yaml["authorized_steps"]
+    assert "idec_training" in idec_yaml["blocked_steps"]
     assert contract["idec"]["training"]["optimizer"] == "AdamW"
     assert contract["idec"]["training"]["learning_rates"] == {
         "encoder_and_decoder": 0.0001,
@@ -94,6 +135,18 @@ def test_idec_config_and_contract_record_approved_rules_and_preserve_layer2():
     assert config.minimum_cluster_fraction == 0.01
     assert config.maximum_cluster_fraction == 0.6
     assert config.downstream_seed == 42
+    assert config.selected_k == 5
+    assert config.full_train_fit_id == 5
+    assert [spec.seed for spec in config.full_population_pca_artifacts] == [
+        42,
+        43,
+        44,
+        45,
+        46,
+    ]
+    assert config.full_population_diagnostics_output_root == (
+        PROJECT_ROOT / "data" / "processed" / "idec_full_population_diagnostics"
+    )
 
     score_2 = contract["personalized_cluster_assignment_drift"]
     assert score_2["status"] == "REGISTERED_NOT_IMPLEMENTED"
@@ -510,3 +563,242 @@ def test_aggregate_reports_reject_user_id_keys():
     assert clustering.payload_has_no_user_id_keys(
         {"subsamples": subsample_reports}
     )
+
+
+def test_full_population_kmeans_seed_rule_and_initialization(tmp_path):
+    config = clustering.load_clustering_analysis_config()
+    for checkpoint_seed in (42, 43, 44, 45, 46):
+        expected = int(
+            np.random.SeedSequence(
+                [config.downstream_seed, checkpoint_seed, config.selected_k, 5]
+            ).generate_state(1, dtype=np.uint32)[0]
+        )
+        actual = clustering.derive_full_population_kmeans_random_state(
+            downstream_seed=config.downstream_seed,
+            checkpoint_seed=checkpoint_seed,
+            k=config.selected_k,
+        )
+        assert actual == expected
+    with pytest.raises(ValueError):
+        clustering.derive_full_population_kmeans_random_state(
+            downstream_seed=42,
+            checkpoint_seed=42,
+            k=5,
+            full_train_fit_id=4,
+        )
+    assert clustering.derive_full_population_kmeans_random_state(
+        downstream_seed=42, checkpoint_seed=42, k=5
+    ) != clustering.derive_full_population_kmeans_random_state(
+        downstream_seed=42, checkpoint_seed=43, k=5
+    )
+
+    projected, _, config = _synthetic_projected_data(
+        number_of_users=100,
+        windows_per_user=4,
+    )
+    fit = clustering.fit_full_population_kmeans(
+        projected,
+        checkpoint_seed=44,
+        config=config,
+        output_dir=tmp_path,
+    )
+    assert fit.population_size == projected.shape[0]
+    assert fit.labels.shape == (projected.shape[0],)
+    assert fit.centers.shape == (5, 16)
+    assert fit.random_state == clustering.derive_full_population_kmeans_random_state(
+        downstream_seed=config.downstream_seed,
+        checkpoint_seed=44,
+        k=5,
+    )
+    assert fit.diagnostics["viable"] is True
+    assert fit.artifact_path.name == "full_population_kmeans_seed_44.npz"
+    with np.load(fit.artifact_path) as archive:
+        assert int(archive["full_train_fit_id"][0]) == 5
+        assert int(archive["k"][0]) == 5
+        assert int(archive["population_size"][0]) == projected.shape[0]
+        assert int(archive["kmeans_random_state"][0]) == fit.random_state
+        assert np.allclose(archive["centers"], fit.centers)
+        assert np.array_equal(archive["labels"], fit.labels.astype(np.int32))
+    from sklearn.cluster import KMeans
+
+    reference = KMeans(
+        n_clusters=5,
+        init=config.kmeans_initialization,
+        n_init=config.kmeans_n_init,
+        max_iter=config.kmeans_max_iter,
+        tol=config.kmeans_tol,
+        verbose=config.kmeans_verbose,
+        random_state=fit.random_state,
+        copy_x=config.kmeans_copy_x,
+        algorithm=config.kmeans_algorithm,
+    ).fit(projected)
+    assert np.allclose(fit.centers, reference.cluster_centers_)
+    assert np.array_equal(fit.labels, reference.labels_)
+    with pytest.raises(FileExistsError):
+        clustering.fit_full_population_kmeans(
+            projected,
+            checkpoint_seed=44,
+            config=config,
+            output_dir=tmp_path,
+        )
+
+
+def test_behavioral_feature_selection_and_profiles_exclude_context_and_user_id():
+    from insider_threat_detection.training.autoencoder_config import (
+        load_autoencoder_config,
+    )
+
+    layer2_config = load_autoencoder_config("configs/temporal_autoencoder.yaml")
+    indices, names = clustering.select_behavioral_feature_indices(
+        layer2_config.feature_columns,
+        context_features=layer2_config.context_features,
+    )
+    assert len(indices) == len(names) == 112
+    assert "user_id" not in names
+    for context_feature in layer2_config.context_features:
+        assert context_feature not in names
+    assert set(indices).isdisjoint(
+        {layer2_config.feature_columns.index(name) for name in layer2_config.context_features}
+    )
+
+    feature_columns = list(layer2_config.feature_columns) + ["user_id"]
+    indices, names = clustering.select_behavioral_feature_indices(
+        feature_columns,
+        context_features=layer2_config.context_features,
+    )
+    assert len(indices) == 112
+    assert "user_id" not in names
+    assert indices == tuple(
+        index
+        for index, name in enumerate(feature_columns[: len(layer2_config.feature_columns)])
+        if name not in set(layer2_config.context_features)
+    )
+
+    group_local = clustering.build_feature_group_local_indices(
+        names,
+        layer2_config.feature_groups,
+    )
+    values = np.arange(len(names) * 3, dtype=np.float64).reshape(3, len(names))
+    labels = np.array([0, 0, 1], dtype=np.int64)
+    profiles = clustering.compute_feature_profile_diagnostics(
+        values,
+        labels,
+        k=2,
+        feature_names=names,
+        group_local_indices=group_local,
+        context_features_excluded=layer2_config.context_features,
+    )
+    assert profiles["feature_count"] == 112
+    assert profiles["user_id_excluded"] is True
+    assert profiles["context_features_excluded"] == list(
+        layer2_config.context_features
+    )
+    assert all("user_id" not in item["feature_means"] for item in profiles["clusters"])
+    for cluster in profiles["clusters"]:
+        assert cluster["size"] == (2 if cluster["cluster"] == 0 else 1)
+        assert len(cluster["feature_means"]) == 112
+        assert len(cluster["feature_std_ddof_1"]) == 112
+        assert set(cluster["group_means"]) == {
+            group.name for group in layer2_config.feature_groups
+        }
+    assert profiles["clusters"][0]["feature_means"][names[0]] == pytest.approx(
+        float(values[:2, 0].mean())
+    )
+    assert profiles["clusters"][1]["feature_std_ddof_1"][names[0]] == pytest.approx(0.0)
+
+    forbidden_values = np.zeros((3, 112), dtype=np.float64)
+    forbidden_names = list(names)
+    forbidden_names[0] = "user_id"
+    with pytest.raises(ValueError):
+        clustering.compute_feature_profile_diagnostics(
+            forbidden_values,
+            labels,
+            k=2,
+            feature_names=forbidden_names,
+            group_local_indices=group_local,
+            context_features_excluded=layer2_config.context_features,
+        )
+
+
+def test_dominant_cluster_share_and_weekly_switch_missing_week_handling():
+    users = np.array(
+        ["user-a", "user-a", "user-a", "user-a", "user-b", "user-b", "user-b"],
+        dtype=str,
+    )
+    labels = np.array([0, 0, 1, 2, 1, 1, 1], dtype=np.int64)
+    share = clustering.compute_dominant_cluster_share_diagnostics(
+        labels,
+        users,
+        k=3,
+    )
+    assert share["eligible_user_count"] == 2
+    assert share["minimum"] == pytest.approx(0.5)
+    assert share["maximum"] == pytest.approx(1.0)
+    assert share["median"] == pytest.approx(0.75)
+    assert "user-a" not in json.dumps(share)
+    assert clustering.payload_has_no_user_id_keys(share) is True
+
+    week_users = np.array(
+        [
+            "user-a",
+            "user-a",
+            "user-a",
+            "user-b",
+            "user-b",
+            "user-c",
+            "user-c",
+            "user-c",
+        ],
+        dtype=str,
+    )
+    week_labels = np.array([0, 1, 0, 1, 1, 0, 1, 0], dtype=np.int64)
+    week_ordinals = np.array([10, 11, 13, 10, 11, 5, 7, 8], dtype=np.int64)
+    weekly = clustering.compute_weekly_cluster_switch_diagnostics(
+        week_labels,
+        week_users,
+        week_ordinals,
+        k=2,
+    )
+    # user-a: pair 10->11 eligible, gap 11->13 excluded (no bridge);
+    # user-b: pair 10->11 eligible; user-c: 5->7 gap excluded, 7->8 eligible.
+    assert weekly["eligible_user_count"] == 3
+    assert weekly["eligible_user_week_count"] == 8
+    assert weekly["eligible_consecutive_week_pair_count"] == 3
+    assert weekly["switch_count"] == 2
+    assert weekly["switch_rate"] == pytest.approx(2.0 / 3.0)
+    assert weekly["users_with_at_least_one_eligible_pair"] == 3
+    assert weekly["coverage_fraction_of_eligible_users"] == pytest.approx(1.0)
+    assert weekly["excluded_missing_week_gap_event_count"] == 2
+    assert weekly["excluded_missing_week_total_gap_count"] == 2
+    assert weekly["no_bridging_missing_weeks"] is True
+
+    isolated = clustering.compute_weekly_cluster_switch_diagnostics(
+        np.array([0, 1], dtype=np.int64),
+        np.array(["user-z", "user-z"], dtype=str),
+        np.array([1, 3], dtype=np.int64),
+        k=2,
+    )
+    assert isolated["eligible_consecutive_week_pair_count"] == 0
+    assert isolated["switch_count"] == 0
+    assert isolated["switch_rate"] is None
+    assert isolated["excluded_missing_week_gap_event_count"] == 1
+
+
+def test_cramers_v_contingency_and_iso_week_ordinals():
+    labels = np.array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1], dtype=np.int64)
+    weekdays = np.array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1], dtype=np.int64)
+    result = clustering.compute_cramers_v_diagnostics(
+        labels,
+        weekdays,
+        k=2,
+        weekday_count=2,
+    )
+    assert result["contingency_table"] == [[4, 0], [0, 6]]
+    assert result["population_size"] == 10
+    assert result["degrees_of_freedom"] == 1
+    assert result["chi_square"] == pytest.approx(10.0)
+    assert result["cramers_v"] == pytest.approx(1.0)
+    ordinals = clustering.iso_week_ordinals(
+        ["2024-01-01", "2024-01-07", "2024-01-08", "2024-01-15"]
+    )
+    assert ordinals.tolist() == [2817, 2817, 2818, 2819]

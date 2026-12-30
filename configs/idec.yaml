@@ -1,18 +1,20 @@
 # IDEC downstream configuration.
-# Train-only PCA initialization and K-means clustering-stability analysis are
-# approved for execution. IDEC training, Score 2 implementation, contrastive
-# training, score fusion, threshold selection, and final evaluation remain
-# blocked.
-idec_config_version: "idec_r52_v2"
-status: "APPROVED_FOR_PCA_KMEANS_STABILITY_ONLY"
-approval_status: "PCA_KMEANS_STABILITY_APPROVED_IDEC_TRAINING_BLOCKED"
+# Train-only PCA initialization, K-means clustering-stability analysis, and
+# full-population label-free cluster diagnostics are approved for execution.
+# IDEC training, Score 2 implementation, contrastive training, score fusion,
+# threshold selection, and final evaluation remain blocked.
+idec_config_version: "idec_r52_v3"
+status: "APPROVED_FOR_PCA_KMEANS_STABILITY_AND_DIAGNOSTICS_ONLY"
+approval_status: "PCA_KMEANS_STABILITY_AND_DIAGNOSTICS_APPROVED_IDEC_TRAINING_BLOCKED"
 experiment_name: "idec_personalized_cluster_drift"
-execution_scope: "train_only_pca_kmeans_stability_analysis"
+execution_scope: "train_only_pca_kmeans_stability_and_full_population_diagnostics"
 implementation_allowed: true
 authorized_steps:
   - "pca_fitting"
   - "kmeans"
   - "stability_analysis"
+  - "full_population_kmeans_initialization"
+  - "label_free_cluster_diagnostics"
 blocked_steps:
   - "idec_training"
   - "score_2_implementation"
@@ -23,11 +25,11 @@ blocked_steps:
   - "equal_weight_fusion"
   - "threshold_selection"
   - "final_evaluation"
-block_reason: "IDEC training is not authorized in this task and its weight_decay remains PENDING_APPROVAL; Score 2 implementation, contrastive training, fusion, calibration, threshold selection, and final evaluation remain blocked."
+block_reason: "IDEC training is not authorized in this task even though weight decay is now explicitly registered for future training; Score 2 implementation, contrastive training, fusion, calibration, threshold selection, and final evaluation remain blocked."
 
 contract:
   path: "configs/experiment_contract.yaml"
-  contract_version: "1.4.0"
+  contract_version: "1.5.0"
   idec_section: "idec"
   layer2_section: "layer2"
   layer2_contract_version: "layer2_frozen_v1"
@@ -254,19 +256,125 @@ cluster_diagnostics:
   maximum_acceptable_cluster_size_fraction: 0.60
   constraints_immutable: true
 
+selected_k: 5
+
+full_population_kmeans_initialization:
+  status: "APPROVED_FOR_EXECUTION"
+  applies_to: "each of the five frozen checkpoints independently"
+  do_not_reuse_stability_subsample_centers: true
+  fit_split: "train"
+  population: "all eligible Train active-final-day windows (day_mask[:, -1] == 2) across all users"
+  population_scope: "full_eligible_train_active_final_day_population"
+  uses_frozen_latent_representations: true
+  uses_registered_pca_projection: true
+  pca_projection_source_run: "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+  pca_projection_report_sha256: "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d"
+  pca_projection_artifacts:
+    - seed: 42
+      path: "pca_seed_42.npz"
+      sha256: "8be49161254558921a9490678e3e4115d71083b8e9e676d3c36c080b4d217fe6"
+    - seed: 43
+      path: "pca_seed_43.npz"
+      sha256: "a1fa720ab055c90eed936182fcad11df7c06d4779b7103d0c1b4d9314d2bb0a6"
+    - seed: 44
+      path: "pca_seed_44.npz"
+      sha256: "c19bfadc0a0c195116a49361fe8ec54905db61f41c53c69e62eb9ec5d84fb06b"
+    - seed: 45
+      path: "pca_seed_45.npz"
+      sha256: "7749f8bb248cd75700868b9e4ee72c34a4024a1fae7a10c0541c5d666fa72287"
+    - seed: 46
+      path: "pca_seed_46.npz"
+      sha256: "9ef0716d7cd4c3911b3f326c96056bab9c5724ba9d5afa2c80bfffabc8f0e8cd"
+  k: 5
+  k_selection_status: "SELECTED"
+  initialization: "k-means++"
+  restart_count_n_init: 20
+  max_iter: 300
+  tolerance_tol: 0.0001
+  algorithm: "lloyd"
+  copy_x: true
+  verbose: 0
+  scikit_learn_version: "1.9.1"
+  full_train_fit_id: 5
+  full_train_fit_id_reserved: true
+  random_state_rule: "SeedSequence([downstream_seed, checkpoint_seed, K, full_train_fit_id]).generate_state(1, dtype=uint32)[0] with reserved full_train_fit_id = 5."
+  all_parameters_explicit: true
+  checkpoint_independence: "Every checkpoint is fit independently; never select a single checkpoint."
+  centers_initialization_rule: "Initialize IDEC Student-t cluster-center parameters mu (K x 16) from these fresh full-population K-means centroids in the PCA-projected space; never reuse centers fit on stability-analysis subsamples."
+  record:
+    - "full_population_kmeans_centroids_per_checkpoint"
+    - "full_population_kmeans_labels_per_checkpoint"
+    - "centers_sha256_per_checkpoint"
+    - "kmeans_random_state_per_checkpoint"
+    - "inertia"
+    - "n_iter"
+    - "population_size"
+    - "artifact_sha256"
+
+full_population_cluster_diagnostics:
+  status: "APPROVED_FOR_EXECUTION"
+  output_root: "data/processed/idec_full_population_diagnostics"
+  output_root_requires_fresh_run_directory: true
+  overwrite_existing_artifacts: false
+  independent_per_checkpoint: true
+  uses_fresh_full_population_kmeans_assignments: true
+  never_select_single_checkpoint: true
+  train_only: true
+  labels_and_answers_forbidden: true
+  user_id_policy: "User IDs are used only for chronological grouping of windows into users and calendar weeks for label-free aggregate diagnostics; never as model features and never exported in aggregate manifests or reports."
+  dominant_cluster_share:
+    definition: "For each eligible Train user, the dominant cluster is the hard-assignment cluster with the most active Train windows for that user (ties broken by smallest cluster index). The user dominant-cluster share is that maximum window count divided by the user total eligible active Train window count."
+    aggregation: "Report arithmetic mean, minimum, maximum, quartiles (Q1, median/Q2, Q3), and Q05/Q95 across eligible users; do not report user identifiers."
+    quantile_method: "numpy.percentile linear interpolation"
+    no_user_id_feature: true
+  weekly_cluster_switch_rate:
+    week_definition: "ISO calendar week (Monday through Sunday) containing window_end_date."
+    user_week_dominant_cluster: "For each user and ISO week with at least one eligible active Train window, the dominant cluster is the hard-assignment cluster with the most eligible active windows in that user-week (ties broken by smallest cluster index)."
+    eligible_transition_pair: "Two adjacent eligible weeks for the same user whose ISO week indices differ by exactly 1. Weeks missing for that user are never bridged and excluded gaps do not create transitions."
+    switch_definition: "An eligible consecutive-week pair whose user-week dominant cluster differs."
+    rate_definition: "switch_count / eligible_consecutive_pair_count"
+    report_coverage: "Report total eligible user-weeks, number of eligible consecutive weekly pairs, number of users with at least one eligible consecutive pair, coverage fraction of eligible users with at least one eligible consecutive pair, and counts of excluded missing-week gaps."
+    no_bridging_missing_weeks: true
+  cramers_v:
+    definition: "Cramer V = sqrt(chi2 / (n * min(K - 1, 7 - 1))) for the K x 7 contingency table of hard cluster assignment versus endpoint weekday on the full eligible Train active-final-day population."
+    endpoint_weekday_definition: "Monday=0 through Sunday=6 derived from window_end_date."
+    correction: "No Yates continuity correction; standard uncorrected Pearson chi-square statistic."
+    report_contingency_table: true
+    report_values: ["contingency_table", "chi_square", "degrees_of_freedom", "population_size", "cramers_v"]
+  feature_profiles:
+    feature_set: "Original 112 behavioral features only; exclude the three context features (is_weekend, day_of_week_sin, day_of_week_cos) and user_id."
+    feature_names_source: "configs/experiment_contract.yaml#layer1_representation.retained_feature_columns minus the three context features"
+    feature_values_source: "Endpoint-day rows from data/processed/sequences_v2/train/features.npy selected through window_indices[:, -1] for the eligible active Train windows."
+    preprocessing_policy: "Use stored Layer 2 input values unchanged; apply no new scaling, normalization, log transform, standardization, or weighting."
+    summaries: "Report per-cluster sizes, per-feature arithmetic mean and sample standard deviation (ddof=1 when n>1, otherwise 0.0), and arithmetic-mean summaries for each of the seven frozen feature groups; also report the overall eligible-population feature means for reference."
+    no_new_scaling_or_transforms: true
+  reproducibility:
+    derived_from_recorded_artifacts_and_config: true
+    record_artifact_and_config_hashes: true
+    no_user_ids_in_aggregate_outputs: true
+
 loss:
   total_equation: "L_total = L_rec + 0.1 * L_KL"
   l_rec: "Existing frozen Layer 2 group-balanced Huber reconstruction loss with frozen day-mask weights and context features excluded; unchanged."
-  l_kl: "IDEC Student-t soft assignment versus sharpened target KL divergence."
+  l_kl: "L_KL = KL(P || Q) = sum_i sum_k p_ik * log(p_ik / q_ik), with P detached and gradients through Q."
+  kl_direction: "KL(P || Q): P is the detached sharpened target distribution and Q is the model Student-t soft assignment."
+  kl_reduction: "For a minibatch of B observations, sum over K clusters per observation and average over the B observations: L_KL_batch = (1/B) * sum_i sum_k p_ik * (log(p_ik) - log(q_ik)). The epoch aggregate is the observation-count-weighted mean across minibatches."
+  kl_implementation: "torch.nn.functional.kl_div(input=log(clamp(Q, min=eps)), target=detach(P), reduction='batchmean'), following the PyTorch convention that input is log-probability Q and target is probability P; target P is detached and gradients flow through Q, cluster centers, projection, and encoder."
+  kl_eps: 0.000000000001
   kl_coefficient: 0.1
   kl_coefficient_explicit: true
   student_t_alpha: 1
-  target_distribution: "Sharpened target P computed from current soft assignments q; P is detached (stop-gradient) before KL."
+  target_distribution:
+    formula: "f_k = sum_i q_ik; p_ik = (q_ik^2 / f_k) / sum_j (q_ij^2 / f_j)"
+    population_scope: "Full eligible Train active-final-day population (all eligible windows across all users) computed from full-population soft assignments Q; never computed from minibatches."
+    recompute_schedule: "Recomputed every epoch from the current model full-population soft assignments Q and detached before KL."
+    detach: true
+    row_normalization: "sum_k p_ik = 1 for every observation i"
   target_gradient: "detached"
   kl_gradient_must_reach_encoder: true
   reconstruction_uses_original_32d_latent: true
   clustering_uses_16d_pca_projection: true
-  clustering_representation_and_pca_gradient_flow: "Encoder produces original 32-d latent z. L_rec uses z directly through the unchanged decoder architecture; z is never replaced by the 16-d projection. Clustering uses h = z @ W.T + b where W (16x32) and b (16) are initialized from the per-checkpoint Train PCA components and mean. h feeds Student-t soft assignments q against K centers mu (Kx16). L_KL = KL(q || detach(P)) must propagate gradients through q, mu, h, W, b, z, and back into the encoder."
+  clustering_representation_and_pca_gradient_flow: "Encoder produces original 32-d latent z. L_rec uses z directly through the unchanged decoder architecture; z is never replaced by the 16-d projection. Clustering uses h = z @ W.T + b where W (16x32) and b (16) are initialized from the per-checkpoint Train PCA components and mean. h feeds Student-t soft assignments q against K centers mu (Kx16). L_KL = KL(P || Q) = sum_i sum_k p_ik log(p_ik / q_ik) with detached P must propagate gradients through q, mu, h, W, b, z, and back into the encoder."
 
 idec_architecture:
   encoder_output: "z with shape (batch, 32)"
@@ -280,14 +388,19 @@ idec_architecture:
 training:
   status: "REGISTERED_NOT_AUTHORIZED"
   execution_allowed: false
-  blocked_reason: "IDEC training is not authorized in this task; weight_decay remains PENDING_APPROVAL."
+  blocked_reason: "IDEC training is not authorized in this task; weight decay is registered for future training but training must not start."
   fit_split: "train"
   eligible_population: "Train active-final-day windows (day_mask[:, -1] == 2)"
   optimizer: "AdamW"
   learning_rates:
     encoder_and_decoder: 0.0001
     projection_and_cluster_centers: 0.001
-  weight_decay: "PENDING_APPROVAL"
+  weight_decay:
+    encoder_and_decoder: 0.00001
+    pca_initialized_projection: 0.00001
+    cluster_centers: 0.0
+    applied_via: "AdamW per-parameter-group weight_decay"
+    parameter_group_rule: "Encoder and decoder network parameters use 1e-5; trainable PCA-initialized 32-to-16 projection parameters use 1e-5; Student-t cluster-center parameters use 0. Registered learning rates and all other optimizer settings are preserved."
   batch_size: 512
   max_epochs: 20
   gradient_clip_norm: 1.0
@@ -303,7 +416,7 @@ training:
   early_stopping_metric: "full_population_assignment_change_fraction"
   target_update_interval: 1
   target_update_interval_epochs: 1
-  target_update_policy: "Update detached target P every epoch from the current soft assignments."
+  target_update_policy: "Update detached target P every epoch from full-population soft assignments on all eligible Train active-final-day windows; never from minibatches."
   student_t_alpha: 1
   initialization_from_layer2_checkpoint: true
   trainable_parameters:
@@ -311,7 +424,7 @@ training:
     - "decoder"
     - "pca_initialized_32_to_16_projection"
     - "student_t_cluster_centers"
-  initialization_from_layer2_checkpoint_rule: "Initialize encoder/decoder from each frozen Layer 2 checkpoint, PCA projection independently per checkpoint from Train active-final-day latents, and cluster centers from each checkpoint's Train PCA-projected K-means initialization."
+  initialization_from_layer2_checkpoint_rule: "Initialize encoder/decoder from each frozen Layer 2 checkpoint; initialize PCA projection independently per checkpoint from all eligible Train active-final-day latents; initialize cluster centers from fresh full-population K-means (K=5, full_train_fit_id=5) on all eligible Train active-final-day PCA-projected latents for that checkpoint; never reuse stability-subsample centers."
   reconstruction_loss_unchanged: true
   invalid_or_unavailable_day_weight_in_reconstruction_loss: 0.0
 
@@ -442,9 +555,9 @@ reproducibility:
   output_root: "data/processed/idec_pca_kmeans_stability"
   output_root_requires_fresh_run_directory: true
   overwrite_existing_artifacts: false
-  deterministic_mode: "Explicit deterministic subsampling and per-fit K-means random_state; deterministic full-SVD PCA; software and hardware recorded."
+  deterministic_mode: "Explicit deterministic subsampling and per-fit K-means random_state; deterministic full-SVD PCA; deterministic full-population K-means seed with reserved full_train_fit_id 5; software and hardware recorded."
   pca_random_state_rule: "Not used; full SVD PCA is deterministic."
-  kmeans_random_state_rule: "Per-fit SeedSequence([downstream_seed, checkpoint_seed, candidate_k, subsample_index]).generate_state(1, dtype=uint32)[0]."
+  kmeans_random_state_rule: "Stability subsample fits: SeedSequence([downstream_seed, checkpoint_seed, candidate_k, subsample_index]).generate_state(1, dtype=uint32)[0]. Full-population initialization fits: SeedSequence([downstream_seed, checkpoint_seed, K, full_train_fit_id]).generate_state(1, dtype=uint32)[0] with reserved full_train_fit_id = 5."
   latent_binding_check:
     sample_count: 64
     max_abs_diff_tolerance: 0.01
@@ -475,12 +588,10 @@ acceptance_criteria:
     all_five_checkpoints_must_satisfy_selected_k: true
     selection_rule: "Smallest candidate K satisfying all stability and viability requirements across all five checkpoints."
     no_acceptable_k_label: "NO_ACCEPTABLE_K"
-  pending_values:
-    idec_training_weight_decay: "PENDING_APPROVAL"
+  pending_values: {}
 
 pending_decisions:
-  idec_training:
-    - "weight_decay: PENDING_APPROVAL"
+  idec_training: []
   contrastive_history_mismatch:
     - "augmentations: PENDING_APPROVAL"
     - "pair_construction: PENDING_APPROVAL"

@@ -328,8 +328,8 @@ def test_config_validation_rejects_wrong_counts_partition_context_order_or_names
 
 def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_version():
     assert CONFIG.raw["contract"]["contract_file_version"] == "1.2.0"
-    assert CONFIG.contract["contract_version"] == "1.4.0"
-    assert CONFIG.contract["contract_lineage"]["previous_version"] == "1.3.0"
+    assert CONFIG.contract["contract_version"] == "1.5.0"
+    assert CONFIG.contract["contract_lineage"]["previous_version"] == "1.4.0"
     assert (
         CONFIG.contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
         == "1.2.0"

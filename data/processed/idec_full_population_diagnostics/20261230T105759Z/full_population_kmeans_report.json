@@ -1,0 +1,494 @@
+{
+  "checkpoints": [
+    {
+      "full_population_kmeans": {
+        "artifact": {
+          "path": "full_population_kmeans_seed_42.npz",
+          "sha256": "6691cf27ec935d4d82ac7eafe5cc4a820875723b6fb138f4ffae49705e52d9cf"
+        },
+        "centers_sha256": "1c6f03b9db49195e10225b03a3be0303dcca155a6bd97297b325fddd55ed3139",
+        "centers_shape": [
+          5,
+          16
+        ],
+        "checkpoint_seed": 42,
+        "cluster_diagnostics": {
+          "above_maximum_threshold_cluster_count": 0,
+          "below_minimum_threshold_cluster_count": 0,
+          "candidate_k": 5,
+          "cluster_counts": [
+            82022,
+            46368,
+            73360,
+            141404,
+            77885
+          ],
+          "cluster_percentages": [
+            19.48085569270305,
+            11.012756537992917,
+            17.423564087887343,
+            33.584537299395066,
+            18.498286382021618
+          ],
+          "cluster_shares": [
+            0.1948085569270305,
+            0.11012756537992918,
+            0.17423564087887344,
+            0.3358453729939507,
+            0.18498286382021617
+          ],
+          "cluster_size_distribution": [
+            46368,
+            73360,
+            77885,
+            82022,
+            141404
+          ],
+          "convergence_warnings": [],
+          "empty_cluster_count": 0,
+          "fitting_population": 421039,
+          "imbalance": {
+            "largest_to_smallest_ratio": 3.0496031746031744,
+            "max_cluster_share": 0.3358453729939507,
+            "min_cluster_share": 0.11012756537992918
+          },
+          "ineligibility_reasons": [],
+          "largest_cluster_share": 0.3358453729939507,
+          "largest_cluster_size": 141404,
+          "largest_to_smallest_ratio": 3.0496031746031744,
+          "max_cluster_share": 0.3358453729939507,
+          "maximum_cluster_size_fraction": 0.6,
+          "maximum_cluster_size_threshold": 252623.4,
+          "mean_cluster_size": 84207.8,
+          "minimum_cluster_size_fraction": 0.01,
+          "minimum_cluster_size_threshold": 4210.39,
+          "singleton_cluster_count": 0,
+          "smallest_cluster_share": 0.11012756537992918,
+          "smallest_cluster_size": 46368,
+          "very_small_cluster_count": 0,
+          "viable": true
+        },
+        "full_train_fit_id": 5,
+        "inertia": 3282143.506496777,
+        "k": 5,
+        "kmeans_random_state": 3951715116,
+        "n_iter": 5,
+        "population_size": 421039
+      },
+      "pca_projection": {
+        "path": "pca_seed_42.npz",
+        "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+        "seed": 42,
+        "sha256": "8be49161254558921a9490678e3e4115d71083b8e9e676d3c36c080b4d217fe6",
+        "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+      },
+      "seed": 42
+    },
+    {
+      "full_population_kmeans": {
+        "artifact": {
+          "path": "full_population_kmeans_seed_43.npz",
+          "sha256": "1fffbf0a490907db1816271fdd8f252a9f7201abc20a1f0492610ecac3f65561"
+        },
+        "centers_sha256": "6d0e3580b1fd4cfea5f5f5c167f3448771fe4621d61d5335a4055ee107162f42",
+        "centers_shape": [
+          5,
+          16
+        ],
+        "checkpoint_seed": 43,
+        "cluster_diagnostics": {
+          "above_maximum_threshold_cluster_count": 0,
+          "below_minimum_threshold_cluster_count": 0,
+          "candidate_k": 5,
+          "cluster_counts": [
+            77996,
+            82027,
+            140731,
+            48464,
+            71821
+          ],
+          "cluster_percentages": [
+            18.52464973553519,
+            19.48204323114961,
+            33.42469462448847,
+            11.510572654789698,
+            17.05803975403704
+          ],
+          "cluster_shares": [
+            0.18524649735535187,
+            0.1948204323114961,
+            0.33424694624488466,
+            0.11510572654789698,
+            0.17058039754037038
+          ],
+          "cluster_size_distribution": [
+            48464,
+            71821,
+            77996,
+            82027,
+            140731
+          ],
+          "convergence_warnings": [],
+          "empty_cluster_count": 0,
+          "fitting_population": 421039,
+          "imbalance": {
+            "largest_to_smallest_ratio": 2.9038255199735885,
+            "max_cluster_share": 0.33424694624488466,
+            "min_cluster_share": 0.11510572654789698
+          },
+          "ineligibility_reasons": [],
+          "largest_cluster_share": 0.33424694624488466,
+          "largest_cluster_size": 140731,
+          "largest_to_smallest_ratio": 2.9038255199735885,
+          "max_cluster_share": 0.33424694624488466,
+          "maximum_cluster_size_fraction": 0.6,
+          "maximum_cluster_size_threshold": 252623.4,
+          "mean_cluster_size": 84207.8,
+          "minimum_cluster_size_fraction": 0.01,
+          "minimum_cluster_size_threshold": 4210.39,
+          "singleton_cluster_count": 0,
+          "smallest_cluster_share": 0.11510572654789698,
+          "smallest_cluster_size": 48464,
+          "very_small_cluster_count": 0,
+          "viable": true
+        },
+        "full_train_fit_id": 5,
+        "inertia": 2554633.894244843,
+        "k": 5,
+        "kmeans_random_state": 4148631894,
+        "n_iter": 13,
+        "population_size": 421039
+      },
+      "pca_projection": {
+        "path": "pca_seed_43.npz",
+        "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+        "seed": 43,
+        "sha256": "a1fa720ab055c90eed936182fcad11df7c06d4779b7103d0c1b4d9314d2bb0a6",
+        "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+      },
+      "seed": 43
+    },
+    {
+      "full_population_kmeans": {
+        "artifact": {
+          "path": "full_population_kmeans_seed_44.npz",
+          "sha256": "33bd0dd2974d8adf4ccc66b45e46f5c0990494ce6061248ea8151cbb3636b913"
+        },
+        "centers_sha256": "c5955e69ed76263462392113517225bfed98cda634736a9c1eef6f0cd48eae85",
+        "centers_shape": [
+          5,
+          16
+        ],
+        "checkpoint_seed": 44,
+        "cluster_diagnostics": {
+          "above_maximum_threshold_cluster_count": 0,
+          "below_minimum_threshold_cluster_count": 0,
+          "candidate_k": 5,
+          "cluster_counts": [
+            71723,
+            82051,
+            48308,
+            143705,
+            75252
+          ],
+          "cluster_percentages": [
+            17.034764000484515,
+            19.48774341569308,
+            11.473521455257114,
+            34.1310424925007,
+            17.872928636064593
+          ],
+          "cluster_shares": [
+            0.17034764000484515,
+            0.19487743415693082,
+            0.11473521455257114,
+            0.34131042492500696,
+            0.17872928636064592
+          ],
+          "cluster_size_distribution": [
+            48308,
+            71723,
+            75252,
+            82051,
+            143705
+          ],
+          "convergence_warnings": [],
+          "empty_cluster_count": 0,
+          "fitting_population": 421039,
+          "imbalance": {
+            "largest_to_smallest_ratio": 2.974766084292457,
+            "max_cluster_share": 0.34131042492500696,
+            "min_cluster_share": 0.11473521455257114
+          },
+          "ineligibility_reasons": [],
+          "largest_cluster_share": 0.34131042492500696,
+          "largest_cluster_size": 143705,
+          "largest_to_smallest_ratio": 2.974766084292457,
+          "max_cluster_share": 0.34131042492500696,
+          "maximum_cluster_size_fraction": 0.6,
+          "maximum_cluster_size_threshold": 252623.4,
+          "mean_cluster_size": 84207.8,
+          "minimum_cluster_size_fraction": 0.01,
+          "minimum_cluster_size_threshold": 4210.39,
+          "singleton_cluster_count": 0,
+          "smallest_cluster_share": 0.11473521455257114,
+          "smallest_cluster_size": 48308,
+          "very_small_cluster_count": 0,
+          "viable": true
+        },
+        "full_train_fit_id": 5,
+        "inertia": 2650259.0980040217,
+        "k": 5,
+        "kmeans_random_state": 992743216,
+        "n_iter": 7,
+        "population_size": 421039
+      },
+      "pca_projection": {
+        "path": "pca_seed_44.npz",
+        "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+        "seed": 44,
+        "sha256": "c19bfadc0a0c195116a49361fe8ec54905db61f41c53c69e62eb9ec5d84fb06b",
+        "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+      },
+      "seed": 44
+    },
+    {
+      "full_population_kmeans": {
+        "artifact": {
+          "path": "full_population_kmeans_seed_45.npz",
+          "sha256": "f9e5fb5ea417a8792fe49849e41af73e70767d4905fc24152d5b6880fa1c8181"
+        },
+        "centers_sha256": "ce41f74415a46a87c11b4572224cbbaae3165bb50327856c56dd08e0358f6a64",
+        "centers_shape": [
+          5,
+          16
+        ],
+        "checkpoint_seed": 45,
+        "cluster_diagnostics": {
+          "above_maximum_threshold_cluster_count": 0,
+          "below_minimum_threshold_cluster_count": 0,
+          "candidate_k": 5,
+          "cluster_counts": [
+            140988,
+            82019,
+            72121,
+            49166,
+            76745
+          ],
+          "cluster_percentages": [
+            33.48573410064151,
+            19.480143169635117,
+            17.12929206083047,
+            11.67730305268633,
+            18.227527616206572
+          ],
+          "cluster_shares": [
+            0.33485734100641507,
+            0.19480143169635117,
+            0.1712929206083047,
+            0.1167730305268633,
+            0.18227527616206574
+          ],
+          "cluster_size_distribution": [
+            49166,
+            72121,
+            76745,
+            82019,
+            140988
+          ],
+          "convergence_warnings": [],
+          "empty_cluster_count": 0,
+          "fitting_population": 421039,
+          "imbalance": {
+            "largest_to_smallest_ratio": 2.867591424968474,
+            "max_cluster_share": 0.33485734100641507,
+            "min_cluster_share": 0.1167730305268633
+          },
+          "ineligibility_reasons": [],
+          "largest_cluster_share": 0.33485734100641507,
+          "largest_cluster_size": 140988,
+          "largest_to_smallest_ratio": 2.867591424968474,
+          "max_cluster_share": 0.33485734100641507,
+          "maximum_cluster_size_fraction": 0.6,
+          "maximum_cluster_size_threshold": 252623.4,
+          "mean_cluster_size": 84207.8,
+          "minimum_cluster_size_fraction": 0.01,
+          "minimum_cluster_size_threshold": 4210.39,
+          "singleton_cluster_count": 0,
+          "smallest_cluster_share": 0.1167730305268633,
+          "smallest_cluster_size": 49166,
+          "very_small_cluster_count": 0,
+          "viable": true
+        },
+        "full_train_fit_id": 5,
+        "inertia": 2125896.6361437486,
+        "k": 5,
+        "kmeans_random_state": 98873586,
+        "n_iter": 13,
+        "population_size": 421039
+      },
+      "pca_projection": {
+        "path": "pca_seed_45.npz",
+        "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+        "seed": 45,
+        "sha256": "7749f8bb248cd75700868b9e4ee72c34a4024a1fae7a10c0541c5d666fa72287",
+        "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+      },
+      "seed": 45
+    },
+    {
+      "full_population_kmeans": {
+        "artifact": {
+          "path": "full_population_kmeans_seed_46.npz",
+          "sha256": "b0a75db6f1c15352d7dc28097c819fb73f673f42dcb94a48ee38b103e057fbbf"
+        },
+        "centers_sha256": "1f1e5de294fe21bff4a76d84fc4ea650f538d3bd6a8938f1b2f58e32e9d10695",
+        "centers_shape": [
+          5,
+          16
+        ],
+        "checkpoint_seed": 46,
+        "cluster_diagnostics": {
+          "above_maximum_threshold_cluster_count": 0,
+          "below_minimum_threshold_cluster_count": 0,
+          "candidate_k": 5,
+          "cluster_counts": [
+            48883,
+            141173,
+            82044,
+            72515,
+            76424
+          ],
+          "cluster_percentages": [
+            11.610088376611193,
+            33.52967302316412,
+            19.4860808618679,
+            17.222870090419175,
+            18.151287647937604
+          ],
+          "cluster_shares": [
+            0.11610088376611193,
+            0.33529673023164125,
+            0.19486080861867902,
+            0.17222870090419176,
+            0.18151287647937603
+          ],
+          "cluster_size_distribution": [
+            48883,
+            72515,
+            76424,
+            82044,
+            141173
+          ],
+          "convergence_warnings": [],
+          "empty_cluster_count": 0,
+          "fitting_population": 421039,
+          "imbalance": {
+            "largest_to_smallest_ratio": 2.8879774154614077,
+            "max_cluster_share": 0.33529673023164125,
+            "min_cluster_share": 0.11610088376611193
+          },
+          "ineligibility_reasons": [],
+          "largest_cluster_share": 0.33529673023164125,
+          "largest_cluster_size": 141173,
+          "largest_to_smallest_ratio": 2.8879774154614077,
+          "max_cluster_share": 0.33529673023164125,
+          "maximum_cluster_size_fraction": 0.6,
+          "maximum_cluster_size_threshold": 252623.4,
+          "mean_cluster_size": 84207.8,
+          "minimum_cluster_size_fraction": 0.01,
+          "minimum_cluster_size_threshold": 4210.39,
+          "singleton_cluster_count": 0,
+          "smallest_cluster_share": 0.11610088376611193,
+          "smallest_cluster_size": 48883,
+          "very_small_cluster_count": 0,
+          "viable": true
+        },
+        "full_train_fit_id": 5,
+        "inertia": 2285532.84718372,
+        "k": 5,
+        "kmeans_random_state": 2276112552,
+        "n_iter": 7,
+        "population_size": 421039
+      },
+      "pca_projection": {
+        "path": "pca_seed_46.npz",
+        "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+        "seed": 46,
+        "sha256": "9ef0716d7cd4c3911b3f326c96056bab9c5724ba9d5afa2c80bfffabc8f0e8cd",
+        "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+      },
+      "seed": 46
+    }
+  ],
+  "config_sha256": {
+    "contract": "f4762c575679c4518c8abf684571de45013c4d71f07bceb4b0c4e2cfd48da50b",
+    "idec_config": "89e17f9fea7c8a64b59b6eb543aa188bd40406088bed2db92b4e248731c72ced",
+    "layer2_config": "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
+  },
+  "created_at_utc": "2026-12-30T10:57:57.438304+00:00",
+  "feature_order_hash": "6c7f650ed3bea1dbedb2607a244849900c6717d5e6374e77969389c31fe2f95b",
+  "no_user_ids_in_aggregate_report": true,
+  "pca_projection_source": {
+    "artifacts": [
+      {
+        "path": "pca_seed_42.npz",
+        "seed": 42,
+        "sha256": "8be49161254558921a9490678e3e4115d71083b8e9e676d3c36c080b4d217fe6"
+      },
+      {
+        "path": "pca_seed_43.npz",
+        "seed": 43,
+        "sha256": "a1fa720ab055c90eed936182fcad11df7c06d4779b7103d0c1b4d9314d2bb0a6"
+      },
+      {
+        "path": "pca_seed_44.npz",
+        "seed": 44,
+        "sha256": "c19bfadc0a0c195116a49361fe8ec54905db61f41c53c69e62eb9ec5d84fb06b"
+      },
+      {
+        "path": "pca_seed_45.npz",
+        "seed": 45,
+        "sha256": "7749f8bb248cd75700868b9e4ee72c34a4024a1fae7a10c0541c5d666fa72287"
+      },
+      {
+        "path": "pca_seed_46.npz",
+        "seed": 46,
+        "sha256": "9ef0716d7cd4c3911b3f326c96056bab9c5724ba9d5afa2c80bfffabc8f0e8cd"
+      }
+    ],
+    "pca_report_sha256": "93e34897c262deec1820b5053c05698e1e3265b5ddac457234f95a696be74a0d",
+    "source_run": "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+  },
+  "population": {
+    "active_final_day_fraction": 0.6967752718992235,
+    "active_final_day_windows": 421039,
+    "excluded_invalid_or_unavailable_final_day_windows": 0,
+    "excluded_zero_activity_final_day_windows": 183229,
+    "excluded_zero_activity_fraction": 0.3032247281007765,
+    "inactive_endpoint_fraction": 0.3032247281007765,
+    "inactive_endpoint_limitation": "Approximately 30% of Train windows end on a zero-activity/inactive final day and are excluded from PCA fitting, K-means fitting, and stability analysis; results characterize active-endpoint behavior only and do not score inactivity.",
+    "selection_rule": "day_mask[:, -1] == 2",
+    "split": "train",
+    "total_train_windows": 604268,
+    "unique_active_users": 2000
+  },
+  "report_type": "train_only_full_population_kmeans_initialization_v1",
+  "settings": {
+    "algorithm": "lloyd",
+    "all_parameters_explicit": true,
+    "copy_x": true,
+    "do_not_reuse_stability_subsample_centers": true,
+    "fit_population": "full_eligible_train_active_final_day_population",
+    "full_train_fit_id": 5,
+    "initialization": "k-means++",
+    "k": 5,
+    "k_selection_status": "SELECTED",
+    "max_iter": 300,
+    "random_state_rule": "SeedSequence([downstream_seed, checkpoint_seed, K, full_train_fit_id]).generate_state(1, dtype=uint32)[0] with reserved full_train_fit_id = 5.",
+    "restart_count_n_init": 20,
+    "scikit_learn_version": "1.9.1",
+    "tolerance_tol": 0.0001,
+    "verbose": 0
+  }
+}

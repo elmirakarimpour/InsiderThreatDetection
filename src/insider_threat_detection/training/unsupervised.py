@@ -20,7 +20,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
 
 from ..models.bilstm_autoencoder import BiLSTMAutoencoder
-
+from .idec_objective import compute_dec_target_distribution, kl_divergence_pq
 
 # ============================================================
 # Configuration
@@ -741,14 +741,8 @@ class StudentTClustering(nn.Module):
 
     @staticmethod
     def sharpened_target(q: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
-        """Return the IDEC sharpened target distribution p for soft q."""
-        if q.ndim != 2 or q.size(0) == 0 or q.size(1) == 0:
-            raise ValueError("q must be a non-empty 2D tensor.")
-        q = q.clamp_min(0.0)
-        frequencies = q.sum(dim=0, keepdim=True).clamp_min(eps)
-        numerator = q.pow(2) / frequencies
-        denominator = numerator.sum(dim=1, keepdim=True).clamp_min(eps)
-        return numerator / denominator
+        """Return the detached frequency-normalized DEC target p for soft q."""
+        return compute_dec_target_distribution(q, eps=eps, detach=True)
 
     @staticmethod
     def kl_divergence(
@@ -756,12 +750,10 @@ class StudentTClustering(nn.Module):
         q: torch.Tensor,
         eps: float = 1e-12,
     ) -> torch.Tensor:
-        """Mean KL(P || Q) across rows, computed on clamped probabilities."""
+        """KL(P || Q) with detached target P and gradients through Q."""
         if target.shape != q.shape:
             raise ValueError("target and q must have identical shapes.")
-        p = target.clamp_min(eps)
-        q_clamped = q.clamp_min(eps)
-        return (p * (torch.log(p) - torch.log(q_clamped))).sum(dim=1).mean()
+        return kl_divergence_pq(target, q, eps=eps, reduction="batchmean")
 
 
 class _IndexedSequenceDataset(Dataset):
