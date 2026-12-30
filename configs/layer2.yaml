@@ -1,0 +1,340 @@
+# Frozen Layer 2 configuration for the BiLSTM Autoencoder.
+# Architecture, loss, training, Selection interval, and acceptance criteria
+# are frozen before model implementation and training.
+layer2_config_version: "layer2_bilstm_autoencoder_config_v1"
+status: "frozen_before_training"
+experiment_name: "layer2_bilstm_autoencoder"
+
+contract:
+  path: "configs/experiment_contract.yaml"
+  layer2_section: "layer2"
+  frozen_contract_version: "layer2_frozen_v1"
+  contract_file_version: "1.2.0"
+
+preprocessing:
+  input_dataset_version: "cert_r52_daily_115_log1p_v2"
+  transform_implementation_version: "layer2_input_preprocessing_log1p_train_scaler_v1"
+  schema_hash: "02f32c0eb971a910cef876281b8b5de199b0b471f00999a6d575b78309140980"
+  feature_order_hash: "6c7f650ed3bea1dbedb2607a244849900c6717d5e6374e77969389c31fe2f95b"
+  feature_order_source: "configs/experiment_contract.yaml#layer1_representation.retained_feature_columns"
+  sequences_root: "data/processed/sequences_v2"
+  sequence_report: "data/processed/sequences_v2/phase2_sequence_report.json"
+  preprocessing_report: "data/interim/phase2_preprocessing_report_v2.json"
+
+input:
+  input_shape: ["B", 7, 115]
+  sequence_length_days: 7
+  input_feature_count: 115
+  behavioral_feature_count: 112
+  context_feature_count: 3
+  context_features:
+    - "is_weekend"
+    - "day_of_week_sin"
+    - "day_of_week_cos"
+  context_features_are_input_only: true
+  context_features_excluded_from_loss: true
+  context_features_excluded_from_score_1: true
+  user_id_input: false
+  labels_input: false
+  feature_groups:
+    general:
+      expected_count: 7
+      features:
+        - "total_event_count"
+        - "active_hours_count"
+        - "event_hour_concentration"
+        - "weekend_event_count"
+        - "active_source_count"
+        - "source_activity_entropy"
+        - "total_event_count_deviation"
+    hourly_pattern:
+      expected_count: 12
+      features:
+        - "first_event_hour_sin"
+        - "first_event_hour_cos"
+        - "last_event_hour_sin"
+        - "last_event_hour_cos"
+        - "event_hour_sin_mean"
+        - "event_hour_cos_mean"
+        - "hour_bin_00_03_share"
+        - "hour_bin_04_07_share"
+        - "hour_bin_08_11_share"
+        - "hour_bin_12_15_share"
+        - "hour_bin_16_19_share"
+        - "hour_bin_20_23_share"
+    logon:
+      expected_count: 12
+      features:
+        - "logon_event_count"
+        - "logon_active_hours_count"
+        - "logon_first_hour_sin"
+        - "logon_first_hour_cos"
+        - "logon_last_hour_sin"
+        - "logon_last_hour_cos"
+        - "logon_weekend_event_count"
+        - "logon_unique_pc_count"
+        - "logon_new_pc_count"
+        - "logon_event_count_deviation"
+        - "logon_count"
+        - "logoff_count"
+    device:
+      expected_count: 17
+      features:
+        - "device_event_count"
+        - "device_active_hours_count"
+        - "device_first_hour_sin"
+        - "device_first_hour_cos"
+        - "device_last_hour_sin"
+        - "device_last_hour_cos"
+        - "device_weekend_event_count"
+        - "device_unique_pc_count"
+        - "device_new_pc_count"
+        - "device_event_count_deviation"
+        - "device_connect_count"
+        - "device_disconnect_count"
+        - "device_file_tree_nonempty_count"
+        - "device_file_tree_entry_count"
+        - "device_file_tree_max_entries"
+        - "device_file_tree_max_depth"
+        - "device_unique_drive_count"
+    file:
+      expected_count: 25
+      features:
+        - "file_event_count"
+        - "file_active_hours_count"
+        - "file_first_hour_sin"
+        - "file_first_hour_cos"
+        - "file_last_hour_sin"
+        - "file_last_hour_cos"
+        - "file_weekend_event_count"
+        - "file_unique_pc_count"
+        - "file_new_pc_count"
+        - "file_event_count_deviation"
+        - "file_open_count"
+        - "file_write_count"
+        - "file_to_removable_count"
+        - "file_from_removable_count"
+        - "file_removable_activity_count"
+        - "file_unique_file_count"
+        - "file_unique_extension_count"
+        - "file_document_count"
+        - "file_pdf_count"
+        - "file_image_count"
+        - "file_text_count"
+        - "file_archive_count"
+        - "file_executable_count"
+        - "file_new_extension_count"
+        - "file_new_category_count"
+    email:
+      expected_count: 25
+      features:
+        - "email_event_count"
+        - "email_active_hours_count"
+        - "email_first_hour_sin"
+        - "email_first_hour_cos"
+        - "email_last_hour_sin"
+        - "email_last_hour_cos"
+        - "email_weekend_event_count"
+        - "email_unique_pc_count"
+        - "email_new_pc_count"
+        - "email_event_count_deviation"
+        - "email_send_count"
+        - "email_receive_count"
+        - "email_to_recipient_count"
+        - "email_cc_recipient_count"
+        - "email_bcc_recipient_count"
+        - "email_unique_recipient_count"
+        - "email_unique_sender_count"
+        - "emails_with_attachments_count"
+        - "total_attachment_count"
+        - "multi_recipient_email_count"
+        - "email_sent_size_total_log1p"
+        - "email_sent_size_mean_log1p"
+        - "email_received_size_total_log1p"
+        - "email_received_size_mean_log1p"
+        - "email_new_recipient_count"
+    http:
+      expected_count: 14
+      features:
+        - "http_event_count"
+        - "http_active_hours_count"
+        - "http_first_hour_sin"
+        - "http_first_hour_cos"
+        - "http_last_hour_sin"
+        - "http_last_hour_cos"
+        - "http_weekend_event_count"
+        - "http_unique_pc_count"
+        - "http_new_pc_count"
+        - "http_event_count_deviation"
+        - "http_unique_host_count"
+        - "http_host_entropy"
+        - "http_top_host_share"
+        - "http_new_host_count"
+
+architecture:
+  input_size: 115
+  sequence_length: 7
+  encoder:
+    type: "BiLSTM"
+    input_size: 115
+    num_layers: 1
+    hidden_size: 64
+    hidden_size_per_direction: 64
+    bidirectional: true
+    concatenated_hidden_size: 128
+    dropout: 0.0
+  latent:
+    type: "Linear"
+    in_features: 128
+    out_features: 32
+    latent_size: 32
+  decoder:
+    type: "unidirectional LSTM"
+    num_layers: 1
+    hidden_size: 64
+    bidirectional: false
+    latent_repeated_across_days: true
+    positional_day_embedding_size: 8
+    positional_day_embedding_count: 7
+    per_day_input_size: 40
+  head:
+    type: "Linear"
+    in_features: 64
+    out_features: 115
+  user_identity_input: false
+  label_input: false
+
+loss:
+  type: "group_balanced_huber"
+  huber_delta: 1.0
+  group_combination: "arithmetic_mean_of_seven_group_means"
+  group_balance: true
+  context_features_excluded: true
+  context_features_weight: 0.0
+  day_mask_codes:
+    0: "invalid_or_unavailable_position"
+    1: "observed_zero_activity_day"
+    2: "observed_active_day"
+  day_weights:
+    0: 0.0
+    1: 0.25
+    2: 1.0
+  aggregation: "L = sum(w[b,t] * e[b,t]) / sum(w[b,t])"
+  forbidden:
+    - "flat_112_feature_sum"
+    - "implicit_larger_group_weighting"
+    - "context_feature_contribution"
+    - "invalid_position_treated_as_zero_activity"
+    - "different_denominator"
+
+score_1:
+  definition: "Group-balanced Huber reconstruction error for the final day of the seven-day window."
+  endpoint_day_only: true
+  active_day_scored: true
+  inactive_day_score: null
+  inactive_day_available: false
+  zero_fill_inactive: false
+  seven_day_average_diagnostic_only: true
+  seven_day_average_is_score_1: false
+  context_features_excluded: true
+  limitation: "Score 1 measures reconstruction deviation on active days only. It does not directly score inactivity."
+  score_output_columns:
+    - "user_id"
+    - "date"
+    - "score1"
+    - "score1_available"
+    - "seed"
+    - "run_id"
+
+training:
+  optimizer: "AdamW"
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  batch_size: 512
+  max_epochs: 30
+  early_stopping_patience: 5
+  gradient_clip_norm: 1.0
+  huber_delta: 1.0
+  inactive_day_weight: 0.25
+  latent_size: 32
+  positional_embedding_size: 8
+  seeds: [42, 43, 44, 45, 46]
+  downstream_seed: 42
+  device: "auto"
+  deterministic: true
+  dataloader:
+    batch_size: 512
+    shuffle_train: true
+    drop_last: false
+    num_workers: 0
+    memory_mapped_features: true
+
+selection:
+  split: "validation"
+  window_end_start: "2010-11-14"
+  window_end_end: "2010-12-17"
+  early_stopping_population: "active_final_day_only"
+  primary_metric: "active_final_day_group_balanced_huber_loss"
+  forbidden_splits:
+    - "test"
+  forbidden_blocks:
+    - "calibration"
+    - "threshold"
+  infer_active_final_day_from: "day_mask[:, -1] == 2"
+  infer_zero_activity_final_day_from: "day_mask[:, -1] == 1"
+  infer_invalid_unavailable_final_day_from: "day_mask[:, -1] == 0"
+  all_zero_baseline_evaluated_once_in_scaled_input_space: true
+
+acceptance_criteria:
+  frozen_before_training: true
+  selection_reconstruction_improvement:
+    metric: "group_balanced_huber_reconstruction_error"
+    minimum_relative_improvement_vs_all_zero: 0.2
+    primary_population: "selection_active_final_day_windows"
+    secondary_report: "all_window_diagnostics_reported_separately"
+    all_window_uses_day_weights: true
+    all_window_does_not_replace_primary: true
+  latent_collapse:
+    latent_dimensions: 32
+    dimension_std_min: 0.0001
+    report_each_dimension: true
+    fail_if_any_dimension_collapsed: true
+    population: "selection_active_final_day_windows"
+  cross_seed_stability:
+    seeds: [42, 43, 44, 45, 46]
+    population: "common_selection_active_final_day_window_indices"
+    report_all_five_losses: true
+    report_all_ten_pairwise_spearman: true
+    report_full_5x5_matrix: true
+    minimum_pairwise_spearman: 0.8
+    require_every_pair_at_least: 0.8
+    all_window_diagnostics_separate: true
+  all_zero_baseline:
+    input: "zero_tensor_in_exact_scaled_model_input_space"
+    same_groups_features_huber_endpoint_eligibility_and_aggregation: true
+    identical_across_seeds: true
+
+threshold_dependency:
+  alert_budget_status: "PENDING_AUTHORITATIVE_ALERT_BUDGET"
+  explicit_alert_budget: null
+  layer2_training_blocked: false
+  note: "Unresolved q95 alert budget is a Layer 5 dependency; do not fabricate or derive it from Selection, Calibration, Threshold, or Test."
+
+outputs:
+  root: "data/processed/layer2_bilstm_autoencoder"
+  require_fresh_run_directory: true
+  overwrite_existing_outputs: false
+  per_seed_files:
+    - "best_checkpoint.pt"
+    - "frozen_config.yaml"
+    - "training_history.json"
+    - "selection_diagnostics.json"
+    - "train_latents.npz"
+    - "selection_latents.npz"
+    - "train_score1.csv.gz"
+    - "selection_score1.csv.gz"
+    - "run_manifest.json"
+  run_level_files:
+    - "run_manifest.json"
+    - "layer2_acceptance_report.json"
+    - "layer2_summary.md"
