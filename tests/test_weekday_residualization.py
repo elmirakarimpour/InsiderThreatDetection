@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -155,7 +157,7 @@ def test_dominant_share_audit_recomputes_raw_assignments_without_identifiers():
 
 def test_experiment_configuration_matches_registered_protocol():
     root, document, digest, config = weekday.load_experiment_configuration()
-    assert root.name == "InsiderThreatDetection"
+    assert root.resolve() == Path(__file__).resolve().parents[1]
     assert len(digest) == 64
     assert tuple(document["kmeans"]["candidate_k"]) == (5, 8, 10, 15)
     assert tuple(document["pre_registered_criteria"]["preserve_candidate_k"]) == (
