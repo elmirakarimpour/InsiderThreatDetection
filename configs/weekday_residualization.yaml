@@ -1,0 +1,107 @@
+# Train-only weekday-mean latent residualization experiment.
+# Criteria are fixed before execution and must not be changed after seeing
+# results. No labels, answers, Validation, Test, IDEC training, Autoencoder
+# retraining, or frozen-artifact modification is permitted.
+experiment_config_version: "weekday_residualization_train_only_v1"
+status: "APPROVED_FOR_TRAIN_ONLY_DIAGNOSTIC_EXPERIMENT"
+experiment_name: "idec_weekday_mean_latent_residualization"
+execution_scope: "train_only_weekday_residualization_pca_kmeans_stability_and_original_partition_comparison"
+
+contract:
+  path: "configs/experiment_contract.yaml"
+  contract_version: "1.5.0"
+  idec_config_path: "configs/idec.yaml"
+  layer2_config_path: "configs/temporal_autoencoder.yaml"
+  layer2_config_sha256: "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
+
+input:
+  split: "train"
+  active_final_day_rule: "day_mask[:, -1] == 2"
+  population: "full eligible Train active-final-day windows across all users"
+  original_full_population_diagnostics_run: "data/processed/idec_full_population_diagnostics/20261230T105759Z"
+  original_full_population_k: 5
+  original_pca_projection_source_run: "data/processed/idec_pca_kmeans_stability/20261230T102105Z"
+  frozen_checkpoint_seeds: [42, 43, 44, 45, 46]
+  latent_dimension: 32
+
+weekday_definition:
+  source: "window_end_date"
+  day_rule: "Monday=0 through Sunday=6"
+  weekday_codes: [0, 1, 2, 3, 4, 5, 6]
+  weekday_names: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+residualization:
+  scope: "per checkpoint independently, using all eligible Train active-final-day windows"
+  formula: "z_residual[i] = z[i] - mean_latent[endpoint_weekday[i]]"
+  weekday_mean_definition: "arithmetic mean of original 32-dimensional latents over all eligible Train active-final-day windows whose endpoint weekday equals that weekday"
+  weekdays_required_nonempty: true
+  reuse_rule: "Train-derived weekday means are used for every subsequent PCA fit, full-population K-means fit, subsample stability fit, and diagnostic within that checkpoint."
+  train_only: true
+  use_validation_test_labels_or_answers: false
+
+pca:
+  input_dimensions: 32
+  output_dimensions: 16
+  solver: "full"
+  centering: true
+  whitening: false
+  scaling: "none"
+  z_score: false
+  random_state: null
+  fit_population: "full eligible Train active-final-day residualized population"
+
+kmeans:
+  candidate_k: [5, 8, 10, 15]
+  initialization: "k-means++"
+  restart_count_n_init: 20
+  max_iter: 300
+  tolerance_tol: 0.0001
+  algorithm: "lloyd"
+  copy_x: true
+  verbose: 0
+  random_state_rules:
+    full_population: "SeedSequence([downstream_seed, checkpoint_seed, K, full_train_fit_id=5]).generate_state(1, dtype=uint32)[0]"
+    stability_subsample: "SeedSequence([downstream_seed, checkpoint_seed, K, subsample_index]).generate_state(1, dtype=uint32)[0]"
+
+stability:
+  downstream_seed: 42
+  full_train_fit_id: 5
+  reuse_previously_registered_user_subsamples: true
+  number_of_subsamples: 5
+  subsample_fraction_of_users: 0.8
+  metric: "adjusted_rand_score on exact common windows between each pair of user subsamples"
+  number_of_pairwise_comparisons: 10
+  acceptance_threshold: 0.8
+  require_every_pair_at_least_threshold: true
+
+cluster_viability:
+  minimum_cluster_fraction: 0.01
+  maximum_cluster_fraction: 0.6
+  empty_clusters_valid: false
+  applied_to: "full-population residualized K-means assignments and all five residualized stability subsample fits"
+
+pre_registered_criteria:
+  preserve_candidate_k: [5, 8, 10, 15]
+  preserve_cluster_size_viability_thresholds: true
+  preserve_user_level_stability_protocol_and_ari_threshold: true
+  stability_criterion: "all ten pairwise ARIs >= 0.8"
+  viability_criterion: "no empty clusters and every cluster share in [0.01, 0.60]"
+  weekday_association_criterion: "Cramer's V < 0.3 for every checkpoint and candidate K"
+  weekday_association_strict_inequality: true
+  no_criteria_changes_after_results: true
+
+output:
+  output_root: "data/processed/idec_weekday_residualization"
+  output_root_requires_fresh_run_directory: true
+  overwrite_existing_artifacts: false
+  preserve_original_and_residualized_outputs_separately: true
+
+restrictions:
+  train_only: true
+  labels_or_answers_allowed: false
+  validation_or_test_access_allowed: false
+  idec_training_allowed: false
+  autoencoder_retraining_allowed: false
+  frozen_artifact_modification_allowed: false
+  score_2_implementation_allowed: false
+  threshold_selection_allowed: false
