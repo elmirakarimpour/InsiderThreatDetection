@@ -9,21 +9,24 @@
 # Paths are relative to the repository root. Machine-specific locations must be
 # supplied through the named environment variables rather than edited here.
 
-contract_version: "1.5.0"
+contract_version: "1.6.0"
 created_on: "2026-12-28"
-updated_on: "2026-12-30"
+updated_on: "2027-01-01"
 status: "ACTIVE"
 project: "InsiderThreatDetection"
 thesis_scope: "Insider Threat Detection Using Deep Learning"
 
 contract_lineage:
-  previous_version: "1.4.0"
-  previous_sha256: "d373b1c0f386b1835bfbe1626c4d92dfc6d5b764daace22adbb6dde5d24f8b1d"
+  previous_version: "1.5.0"
+  previous_sha256: "f4762c575679c4518c8abf684571de45013c4d71f07bceb4b0c4e2cfd48da50b"
+  prior_versions:
+    - version: "1.4.0"
+      sha256: "d373b1c0f386b1835bfbe1626c4d92dfc6d5b764daace22adbb6dde5d24f8b1d"
   historical_contract_preserved_at_tag: "temporal-autoencoder-frozen"
   frozen_layer2_config_path: "configs/temporal_autoencoder.yaml"
   frozen_layer2_config_sha256: "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
   frozen_layer2_config_contract_file_version: "1.2.0"
-  compatibility_note: "Contract v1.5.0 corrects the registered IDEC KL objective to KL(P || Q) with detached P, explicitly defines the full-population DEC target distribution and reduction convention, registers fresh full-population K-means center initialization with reserved full_train_fit_id 5 and explicit weight decay, authorizes Train-only label-free cluster diagnostics, and preserves all historical artifacts including the verbatim layer2 section and frozen Layer 2 config pinned to contract_file_version 1.2.0."
+  compatibility_note: "Contract v1.6.0 registers the design-only Autoencoder Version 2 architectural proposal and pre-registered V2 acceptance criteria, including decoder-only calendar conditioning and a strict weekday-association requirement before any post-hoc residualization. It preserves all historical contract sections verbatim, including layer2 and frozen Layer 2 config pinned to contract_file_version 1.2.0; V2 implementation and training remain blocked pending explicit design approval."
 
 # ---------------------------------------------------------------------------
 # 1. Dataset
@@ -979,6 +982,268 @@ layer2:
     existing_q95_threshold_rule_preserved: true
     threshold_fitting_in_this_commit: false
     note: "No explicit new alert budget was found in the authoritative project specification for the broader Layer 1 q95 threshold contract update. The value is pending; no threshold or budget was fabricated or derived from Selection, Calibration, Validation, or Test, and no Layer 2 threshold fitting was performed."
+
+# ---------------------------------------------------------------------------
+# 4d. Autoencoder Version 2 design proposal (design-only; implementation blocked)
+# ---------------------------------------------------------------------------
+layer2_v2_design:
+  design_version: "layer2_bilstm_autoencoder_v2_design_v1"
+  proposed_config_version: "layer2_bilstm_autoencoder_config_v2"
+  status: "DESIGN_ONLY_NOT_IMPLEMENTED_AWAITING_APPROVAL"
+  implementation_allowed: false
+  training_allowed: false
+  proposed_config_path: "configs/temporal_autoencoder_v2.yaml"
+  proposed_experiment_name: "layer2_bilstm_autoencoder_v2"
+  proposed_output_root: "data/processed/layer2_bilstm_autoencoder_v2"
+  proposal_type: "ARCHITECTURAL_HYPOTHESIS_NOT_ESTABLISHED_IMPROVEMENT"
+  hypothesis: "Providing deterministic calendar covariates directly to the Decoder may reduce the weekday/calendar information that must be retained in the Encoder latent vector for reconstruction; this is a proposed hypothesis and does not guarantee that calendar information will be removed from the latent representation."
+  independent_from_v1: true
+  v1_preserved_completely: true
+
+  scientific_motivation:
+    registered_findings:
+      - "Autoencoder V1 passed its registered reconstruction and latent-stability acceptance criteria."
+      - "Subsequent Train-only diagnostics revealed substantial calendar information in its latent representation."
+      - "Original cluster-versus-weekday Cramer's V was approximately 0.79 across the five checkpoints, exceeding the proposed 0.3 threshold."
+      - "Weekday-mean latent residualization reduced weekday association to below 0.3 for all 20 checkpoint/K combinations."
+      - "However, only 2 of 20 combinations passed all stability and cluster-size criteria."
+      - "No candidate K passed every clustering criterion across all five checkpoints."
+      - "Therefore, successful reconstruction and latent stability do not establish that the latent representation is suitable for behavioral clustering or temporal drift detection."
+    evidence_references:
+      original_full_population_diagnostics_run: "data/processed/idec_full_population_diagnostics/20261230T105759Z"
+      original_cluster_diagnostics_report_sha256: "dc9be9acbe1349e48675cf23d788ecdaf66bf3e55097a18a1f0f7efd6bdc843e"
+      weekday_residualization_run: "data/processed/idec_weekday_residualization/20261230T111812Z"
+      weekday_residualization_results_report_sha256: "94916cd614cda5956ea8e8fa28a501e91a16c35310e7350ff3102eeadde6693c"
+      weekday_residualization_verification_report_sha256: "4316d0721b7535827a86c720b1ff0a97a2bff8411fefe7e37e69db661ab96a72"
+      weekday_residualization_manifest_sha256: "421976b463c2db4faf3cc0ada2c94e5b7b33ac55362e87cba485e2964ef99116"
+    diagnostic_context:
+      original_v1_k5_cramers_v_range: [0.7877423401518733, 0.7931487701960869]
+      proposed_cramers_v_threshold: 0.3
+      residualized_cramers_v_range: [0.020278777231445545, 0.1316320096562256]
+      all_20_residualized_combinations_below_0.3: true
+      all_criteria_pass_combinations: 2
+      total_checkpoint_k_combinations: 20
+      conclusion: "Reconstruction quality and cross-seed latent stability alone are insufficient evidence of a representation suitable for behavioral clustering or temporal drift detection."
+
+  architecture_proposal:
+    intended_design:
+      - "The Encoder learns the latent representation from behavioral inputs."
+      - "The Decoder receives the latent representation plus the corresponding calendar covariates for each of the seven positions."
+      - "Calendar information is provided as an explicit conditioning input to the Decoder, rather than requiring the latent vector to preserve it for reconstruction."
+      - "The clustering representation remains the Encoder's latent vector."
+      - "Calendar conditioning must not become a model feature used directly by the clustering or anomaly-scoring stage."
+    encoder:
+      type: "BiLSTM"
+      behavioral_input_shape: ["B", 7, 112]
+      behavioral_feature_definition: "The canonical 115-feature stored input with the three registered calendar covariates excluded; behavioral feature order otherwise unchanged."
+      excluded_calendar_feature_indices: [9, 10, 11]
+      input_size: 112
+      num_layers: 1
+      hidden_size_per_direction: 64
+      bidirectional: true
+      concatenated_hidden_size: 128
+      output_shape: ["B", 7, 128]
+      dropout: 0.0
+      latent_projection:
+        type: "Linear"
+        input: "Concatenated final forward and backward hidden states [B, 128], unchanged from frozen layer2.architecture.latent"
+        in_features: 128
+        out_features: 32
+        output_shape: ["B", 32]
+      latent_shape: ["B", 32]
+      latent_size: 32
+    calendar_conditioning:
+      source: "Registered Layer 1 per-day calendar covariates already present in the canonical 115-feature input tensor."
+      encoding: "Per-position three-dimensional deterministic calendar vector [is_weekend, day_of_week_sin, day_of_week_cos] using the already registered values unchanged; no learned embedding, one-hot expansion, scaling, noise, or dropout."
+      features:
+        - name: "is_weekend"
+          canonical_input_feature_index_zero_based: 9
+        - name: "day_of_week_sin"
+          canonical_input_feature_index_zero_based: 10
+        - name: "day_of_week_cos"
+          canonical_input_feature_index_zero_based: 11
+      feature_count: 3
+      tensor_shape: ["B", 7, 3]
+      temporal_alignment: "C[b, t, :] is the registered calendar vector for the same temporal position t and calendar date as input window X[b, t, :], for t=0..6 over the inclusive trailing interval [evaluation_date-6, evaluation_date]; no shifting, reversal, pooling, or reordering."
+      deterministic: true
+      detached_conditioning_input: true
+      gradient_note: "Calendar covariate values are external conditioning inputs, not encoder outputs; no gradient is propagated into calendar values, while decoder parameters and encoder latent z receive reconstruction gradients."
+    decoder:
+      type: "unidirectional LSTM"
+      num_layers: 1
+      hidden_size: 64
+      bidirectional: false
+      latent_repeated_across_days: true
+      positional_day_embedding_size: 8
+      positional_day_embedding_shape: ["B", 7, 8]
+      calendar_conditioning_shape: ["B", 7, 3]
+      per_day_input_components: ["repeated_latent_32", "positional_day_embedding_8", "calendar_covariates_3"]
+      per_day_input_size: 43
+      input_shape: ["B", 7, 43]
+      output_shape: ["B", 7, 64]
+    output_head:
+      type: "Linear"
+      in_features: 64
+      out_features: 112
+      output_shape: ["B", 7, 112]
+      target_definition: "The same 112 behavioral features in canonical behavioral order; the three calendar covariates are conditioning inputs only and are not reconstruction targets."
+    reconstruction_loss:
+      unchanged_from_v1: true
+      applies_to: "112 behavioral features in the same seven feature groups as layer2.loss"
+      huber_delta: 1.0
+      group_combination: "Arithmetic mean of the seven behavioral-group errors exactly as in layer2.loss."
+      day_weighting: "Unchanged from layer2.loss: active observed day 1.0, observed zero-activity day 0.25, invalid/unavailable day 0.0."
+      calendar_covariates_excluded_from_loss: true
+    information_flow:
+      canonical_stored_input: "X has shape [B, 7, 115] with canonical feature order preserved; conceptually X = [X_behavioral (112 features), X_calendar (3 features at indices 9, 10, 11)]."
+      encoder_path: "X_behavioral [B, 7, 112] -> BiLSTM Encoder -> latent z [B, 32]. Calendar covariates are not encoder inputs."
+      decoder_path: "z [B, 32] -> repeat across 7 positions; at each position t concatenate positional day embedding [B, 8] and calendar covariates C[:, t, :] [B, 3] -> per-day decoder input [B, 43] -> LSTM Decoder -> Linear Head -> behavioral reconstruction [B, 7, 112]."
+      latent_representation_path: "The clustering representation is the Encoder latent z [B, 32] only; calendar covariates are not appended to z and are not used to post-process z for clustering."
+      clustering_and_scoring_guard: "Calendar conditioning is not a feature directly used by clustering, Personalized Cluster-Assignment Drift (Score 2), or another anomaly-scoring module; clustering receives only the trained Encoder latent representation under the registered PCA/K-means protocol."
+      inference_availability: "Calendar covariates are deterministic and available at inference from the window's calendar dates; they do not use labels, answers, user identity, or future observations."
+    hypothesis_is_not_guarantee: true
+
+  v1_preservation:
+    frozen_config_path: "configs/temporal_autoencoder.yaml"
+    frozen_config_sha256: "1e261037058aacb6b47a3d53a493a38e9f99fdfe35a2a600a25936585abf825b"
+    frozen_config_contract_file_version: "1.2.0"
+    frozen_yaml_must_remain_unchanged: true
+    frozen_model_behavior_must_remain_unchanged: true
+    checkpoints_training_outputs_and_historical_reports_must_not_be_overwritten: true
+    v2_requires_separate_versioned_config_checkpoints_and_output_directory: true
+    v2_outputs_must_not_overwrite_v1_outputs: true
+
+  reproducibility_and_evaluation_protocol:
+    identical_train_validation_partitioning_and_eligibility: true
+    split_version: "cert_r52_chronological_60_20_20_v1"
+    observation_eligibility: "Unchanged from the registered Layer 1/Layer 2 sequence contract and active-final-day rules."
+    seeds: [42, 43, 44, 45, 46]
+    training_settings:
+      identical_to_v1_except_registered_architecture_change: true
+      no_architecture_changes_beyond_registered_v2_architecture: true
+      optimizer: "AdamW"
+      learning_rate: 0.001
+      weight_decay: 0.00001
+      batch_size: 512
+      max_epochs: 30
+      early_stopping_patience: 5
+      gradient_clip_norm: 1.0
+      huber_delta: 1.0
+      inactive_day_weight: 0.25
+      select_checkpoint_on: "validation_subperiods.selection"
+      deterministic_seed_policy: "Same five registered seeds and documented deterministic settings as V1; only the explicitly registered V2 architecture may differ."
+    development_diagnostics:
+      train_only: true
+      label_free: true
+      labels_or_answers_allowed: false
+      validation_or_test_access_allowed: false
+      validation_or_test_used_for_architecture_selection_or_development: false
+      no_supervised_metrics: true
+      supervised_metrics_allowed: false
+      architecture_selection_and_development_must_be_label_free: true
+      diagnostics_include:
+        - "reconstruction_error"
+        - "latent_collapse"
+        - "cross_seed_latent_stability"
+        - "latent_cluster_stability"
+        - "cluster_viability"
+        - "cluster_versus_endpoint_weekday_cramers_v"
+        - "direct_v1_vs_v2_latent_comparison"
+    clustering_evaluation:
+      identical_procedure_to_registered_v1_pca_kmeans_stability_evaluation: true
+      downstream_seed: 42
+      candidate_k: [5, 8, 10, 15]
+      pca_input_dimensions: 32
+      pca_output_dimensions: 16
+      pca_solver: "full"
+      pca_whitening: false
+      pca_scaling: "none"
+      pca_z_score: false
+      kmeans_initialization: "k-means++"
+      kmeans_restart_count_n_init: 20
+      kmeans_max_iter: 300
+      kmeans_tolerance_tol: 0.0001
+      kmeans_algorithm: "lloyd"
+      kmeans_copy_x: true
+      kmeans_verbose: 0
+      same_five_registered_80_percent_user_subsamples: true
+      subsample_count: 5
+      subsample_fraction_of_users: 0.8
+      pairwise_subsample_ari_threshold: 0.8
+      require_all_ten_pairwise_aris_at_least_threshold: true
+      cluster_size_minimum_fraction: 0.01
+      cluster_size_maximum_fraction: 0.60
+      empty_clusters_valid: false
+      minimum_cluster_size_threshold_must_not_be_relaxed: true
+      weekday_association_metric: "Cramer's V between full-population hard cluster assignment and endpoint weekday Monday=0 through Sunday=6"
+      weekday_association_criterion: "strictly less than 0.3"
+      weekday_association_applied_before_any_post_hoc_weekday_mean_residualization: true
+      post_hoc_residualization_not_allowed_for_V2_acceptance: true
+      direct_v1_vs_v2_comparison:
+        required: true
+        matched_checkpoint_seeds: [42, 43, 44, 45, 46]
+        same_eligible_train_active_final_day_windows: true
+        compare_latent_representations: true
+        compare_weekday_associations: true
+        compare_clustering_stability_and_viability: true
+        comparison_scope: "Same eligible Train active-final-day windows and matched checkpoint seeds for direct V1-versus-V2 latent and weekday comparison."
+        primary_v2_acceptance_evaluated_on_unresidualized_v2_latents: true
+        post_hoc_residualization_only_as_separate_secondary_diagnostic: true
+        no_labels_or_answers: true
+        no_supervised_metrics: true
+    acceptance_criteria:
+      pre_registered_and_immutable: true
+      preserve_all_existing_criteria: true
+      same_seeds: [42, 43, 44, 45, 46]
+      same_candidate_k_values: [5, 8, 10, 15]
+      reconstruction_criteria_unchanged_from_layer2: true
+      reconstruction_acceptance:
+        selection_metric: "group-balanced Huber reconstruction error on Selection active-final-day windows"
+        minimum_relative_improvement_vs_all_zero: 0.20
+        primary_population: "Selection active-final-day windows"
+        secondary_report: "all-window diagnostics reported separately"
+        all_zero_baseline_same_conditions: true
+        all_zero_baseline_input: "zero tensor in the exact scaled model input space"
+      latent_stability_criteria_unchanged_from_layer2: true
+      latent_collapse:
+        dimension_std_min: 0.0001
+        fail_if_any_affected_dimension: true
+      cross_seed_latent_stability:
+        all_ten_pairwise_spearman_correlations_required: true
+        minimum_pairwise_spearman: 0.8
+        require_every_pair_at_least: 0.8
+      clustering_stability_criteria:
+        all_ten_pairwise_subsample_aris_required: true
+        minimum_pairwise_subsample_ari: 0.8
+        require_every_pair_at_least: 0.8
+        all_five_checkpoints_required: true
+        every_fitted_subsample_required: true
+      cluster_size_viability_criteria:
+        minimum_cluster_fraction: 0.01
+        maximum_cluster_fraction: 0.60
+        empty_clusters_valid: false
+        every_cluster_in_every_full_and_subsample_fit_must_be_within_bounds: true
+      weekday_association_criterion:
+        metric: "Cramer's V"
+        threshold: 0.3
+        strict_inequality: true
+        applies_to_every_checkpoint_and_candidate_k: true
+        applied_before_post_hoc_weekday_mean_residualization: true
+      candidate_k_acceptance_rule:
+        preserve_existing_smallest_acceptable_k_selection_rule: true
+        candidate_k_acceptable_only_if_all_criteria_pass_across_all_five_checkpoints: true
+        prohibit_selection_based_on_one_or_two_successful_seeds: true
+        no_acceptable_k_label: "NO_ACCEPTABLE_K"
+        no_acceptable_k_policy: "Preserve all results, report NO_ACCEPTABLE_K, do not relax any criterion, and do not proceed with clustering or IDEC training."
+      criteria_must_not_be_changed_after_results: true
+
+  approval_gate:
+    design_approved_for_implementation: false
+    implementation_or_training_authorized_by_this_registration: false
+    requires_explicit_design_approval_before_any_code_or_config_changes: true
+    idec_training_authorized: false
+    score_2_implementation_authorized: false
+    labels_answers_validation_or_test_access_authorized: false
 
 # ---------------------------------------------------------------------------
 # 5. Validation, component selection, and fusion policy

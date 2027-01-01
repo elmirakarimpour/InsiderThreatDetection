@@ -328,8 +328,8 @@ def test_config_validation_rejects_wrong_counts_partition_context_order_or_names
 
 def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_version():
     assert CONFIG.raw["contract"]["contract_file_version"] == "1.2.0"
-    assert CONFIG.contract["contract_version"] == "1.5.0"
-    assert CONFIG.contract["contract_lineage"]["previous_version"] == "1.4.0"
+    assert CONFIG.contract["contract_version"] == "1.6.0"
+    assert CONFIG.contract["contract_lineage"]["previous_version"] == "1.5.0"
     assert (
         CONFIG.contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
         == "1.2.0"
@@ -346,6 +346,65 @@ def test_frozen_config_accepts_only_explicitly_pinned_historical_contract_versio
     ] = "1.1.0"
     with pytest.raises(ValueError, match="contract.contract_file_version"):
         validate_autoencoder_config_document(CONFIG.raw, mismatched_lineage)
+
+
+def test_contract_registers_design_only_v2_without_modifying_frozen_v1():
+    contract = CONFIG.contract
+    v2 = contract["layer2_v2_design"]
+    assert v2["status"] == "DESIGN_ONLY_NOT_IMPLEMENTED_AWAITING_APPROVAL"
+    assert v2["implementation_allowed"] is False
+    assert v2["training_allowed"] is False
+    assert v2["proposed_config_path"] == "configs/temporal_autoencoder_v2.yaml"
+    assert v2["proposal_type"] == "ARCHITECTURAL_HYPOTHESIS_NOT_ESTABLISHED_IMPROVEMENT"
+    assert v2["architecture_proposal"]["hypothesis_is_not_guarantee"] is True
+
+    architecture = v2["architecture_proposal"]
+    assert architecture["encoder"]["input_size"] == 112
+    assert architecture["encoder"]["excluded_calendar_feature_indices"] == [9, 10, 11]
+    assert architecture["calendar_conditioning"]["tensor_shape"] == ["B", 7, 3]
+    assert architecture["calendar_conditioning"]["feature_count"] == 3
+    assert architecture["calendar_conditioning"]["features"] == [
+        {"name": "is_weekend", "canonical_input_feature_index_zero_based": 9},
+        {"name": "day_of_week_sin", "canonical_input_feature_index_zero_based": 10},
+        {"name": "day_of_week_cos", "canonical_input_feature_index_zero_based": 11},
+    ]
+    assert architecture["decoder"]["per_day_input_size"] == 43
+    assert architecture["output_head"]["out_features"] == 112
+    assert "latent_representation_path" in architecture["information_flow"]
+    assert "Calendar conditioning is not a feature directly used by clustering" in (
+        architecture["information_flow"]["clustering_and_scoring_guard"]
+    )
+
+    protocol = v2["reproducibility_and_evaluation_protocol"]
+    assert protocol["seeds"] == [42, 43, 44, 45, 46]
+    assert protocol["development_diagnostics"]["no_supervised_metrics"] is True
+    assert protocol["development_diagnostics"]["validation_or_test_access_allowed"] is False
+    clustering = protocol["clustering_evaluation"]
+    assert clustering["candidate_k"] == [5, 8, 10, 15]
+    assert clustering["pairwise_subsample_ari_threshold"] == 0.8
+    assert clustering["cluster_size_minimum_fraction"] == 0.01
+    assert clustering["cluster_size_maximum_fraction"] == 0.60
+    assert clustering["direct_v1_vs_v2_comparison"]["required"] is True
+
+    criteria = protocol["acceptance_criteria"]
+    assert criteria["preserve_all_existing_criteria"] is True
+    assert criteria["reconstruction_acceptance"]["minimum_relative_improvement_vs_all_zero"] == 0.20
+    assert criteria["latent_collapse"]["dimension_std_min"] == 0.0001
+    assert criteria["cross_seed_latent_stability"]["minimum_pairwise_spearman"] == 0.8
+    assert criteria["clustering_stability_criteria"]["minimum_pairwise_subsample_ari"] == 0.8
+    assert criteria["cluster_size_viability_criteria"]["minimum_cluster_fraction"] == 0.01
+    assert criteria["cluster_size_viability_criteria"]["maximum_cluster_fraction"] == 0.60
+    weekday = criteria["weekday_association_criterion"]
+    assert weekday["threshold"] == 0.3
+    assert weekday["strict_inequality"] is True
+    assert weekday["applied_before_post_hoc_weekday_mean_residualization"] is True
+    assert criteria["candidate_k_acceptance_rule"]["no_acceptable_k_label"] == "NO_ACCEPTABLE_K"
+    assert v2["approval_gate"]["design_approved_for_implementation"] is False
+
+    preservation = v2["v1_preservation"]
+    assert preservation["frozen_config_path"] == "configs/temporal_autoencoder.yaml"
+    assert preservation["frozen_config_sha256"] == CONFIG.sha256
+    assert preservation["v2_outputs_must_not_overwrite_v1_outputs"] is True
 
 
 def test_context_features_excluded_from_loss_and_score1_and_gradients():

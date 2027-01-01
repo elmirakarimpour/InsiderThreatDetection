@@ -29,7 +29,7 @@ block_reason: "IDEC training is not authorized in this task even though weight d
 
 contract:
   path: "configs/experiment_contract.yaml"
-  contract_version: "1.5.0"
+  contract_version: "1.6.0"
   idec_section: "idec"
   layer2_section: "layer2"
   layer2_contract_version: "layer2_frozen_v1"

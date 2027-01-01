@@ -36,8 +36,8 @@ def test_idec_config_and_contract_record_approved_rules_and_preserve_layer2():
         (PROJECT_ROOT / "configs" / "idec.yaml").read_text(encoding="utf-8")
     )
 
-    assert contract["contract_version"] == "1.5.0"
-    assert contract["contract_lineage"]["previous_version"] == "1.4.0"
+    assert contract["contract_version"] == "1.6.0"
+    assert contract["contract_lineage"]["previous_version"] == "1.5.0"
     assert (
         contract["contract_lineage"]["frozen_layer2_config_contract_file_version"]
         == "1.2.0"
